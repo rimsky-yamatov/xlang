@@ -1,0 +1,973 @@
+#include "sema.h"
+#include "builtins.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* ==================== scopes ==================== */
+
+Scope *scope_new(Scope *parent) {
+    Scope *s = xmalloc(sizeof(Scope));
+    s->parent = parent;
+    pv_init(&s->symbols);
+    return s;
+}
+Symbol *scope_lookup_local(Scope *s, const char *name) {
+    for (size_t i = 0; i < s->symbols.len; i++) {
+        Symbol *sym = s->symbols.items[i];
+        if (strcmp(sym->name, name) == 0) return sym;
+    }
+    return NULL;
+}
+Symbol *scope_lookup(Scope *s, const char *name) {
+    while (s) {
+        Symbol *sym = scope_lookup_local(s, name);
+        if (sym) return sym;
+        s = s->parent;
+    }
+    return NULL;
+}
+void scope_define(Scope *s, Symbol *sym) { pv_push(&s->symbols, sym); }
+
+static Symbol *sym_new(SymKind kind, const char *name) {
+    Symbol *s = xmalloc(sizeof(Symbol));
+    s->kind = kind;
+    s->name = xstrdup(name);
+    s->type = NULL;
+    s->is_const = false;
+    pv_init(&s->param_names);
+    pv_init(&s->param_types);
+    s->ret_type = NULL;
+    s->is_method = false;
+    s->owner_struct = NULL;
+    s->fn_node = NULL;
+    s->has_error_return = false;
+    s->is_builtin = false;
+    s->builtin_c_name = NULL;
+    s->struct_info = NULL;
+    pv_init(&s->enum_variants);
+    pv_init(&s->method_sigs);
+    s->module_scope = NULL;
+    s->is_c_module = false;
+    s->c_header = NULL;
+    s->std_module_name = NULL;
+    return s;
+}
+
+/* ==================== module-level state for this compilation ==================== */
+
+typedef struct {
+    SemaResult *out;
+    Scope *global;
+} Mod;
+
+typedef struct {
+    Type *fn_ret_type;
+    StructInfo *current_struct; /* non-NULL while checking a method body */
+} CheckCtx;
+
+static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name);
+static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx);
+static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx);
+static void check_block(Mod *m, Node *block, Scope *parent, CheckCtx *ctx);
+
+/* ==================== type expressions ==================== */
+
+static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
+    if (!te) return type_fresh_var();
+    if (te->tek == TY_NAMED && strcmp(te->str, "Self") == 0) {
+        return self_name ? type_struct_named(self_name) : type_prim(T_SELF);
+    }
+    switch (te->tek) {
+        case TY_POINTER:
+            return type_pointer(type_expr_to_type(m, te->a, self_name));
+        case TY_GENERIC: {
+            if (strcmp(te->str, "array") == 0) {
+                if (te->list.len != 1) {
+                    diag_error(te->file, te->line, te->col, "array<T> takes exactly one type argument");
+                    return type_array(type_fresh_var());
+                }
+                return type_array(type_expr_to_type(m, te->list.items[0], self_name));
+            }
+            if (strcmp(te->str, "map") == 0) {
+                if (te->list.len != 2) {
+                    diag_error(te->file, te->line, te->col, "map<K,V> takes exactly two type arguments");
+                    return type_map(type_prim(T_STRING), type_fresh_var());
+                }
+                return type_map(type_expr_to_type(m, te->list.items[0], self_name), type_expr_to_type(m, te->list.items[1], self_name));
+            }
+            diag_error(te->file, te->line, te->col, "unknown generic type '%s'", te->str);
+            return type_prim(T_UNKNOWN);
+        }
+        case TY_NAMED: {
+            Type *prim = type_lookup_primitive_name(te->str);
+            if (prim) return prim;
+            Symbol *sym = scope_lookup(m->global, te->str);
+            if (sym && sym->kind == SYM_STRUCT) return type_struct_named(te->str);
+            if (sym && sym->kind == SYM_ENUM) return type_enum_named(te->str);
+            diag_error(te->file, te->line, te->col, "unknown type '%s'", te->str);
+            return type_prim(T_UNKNOWN);
+        }
+        default:
+            return type_fresh_var();
+    }
+}
+
+/* ==================== return-kind pre-scan ====================
+ * Syntactically determines whether a function body contains
+ * `return error(...)` and/or `return <value>` so we can pick the right
+ * inferred return type before checking any call sites. */
+
+static bool call_is_error_ctor(Node *e) {
+    return e && e->kind == ND_CALL && e->a && e->a->kind == ND_IDENT &&
+           strcmp(e->a->str, "error") == 0;
+}
+
+static void prescan_stmt(Node *s, bool *has_val, bool *has_err);
+static void prescan_block(Node *b, bool *has_val, bool *has_err) {
+    if (!b) return;
+    for (size_t i = 0; i < b->list.len; i++) prescan_stmt(b->list.items[i], has_val, has_err);
+}
+static void prescan_stmt(Node *s, bool *has_val, bool *has_err) {
+    if (!s) return;
+    switch (s->kind) {
+        case ND_RETURN:
+            if (s->a) { if (call_is_error_ctor(s->a)) *has_err = true; else *has_val = true; }
+            return;
+        case ND_IF:
+            prescan_block(s->b, has_val, has_err);
+            if (s->c) { if (s->c->kind == ND_IF) prescan_stmt(s->c, has_val, has_err); else prescan_block(s->c, has_val, has_err); }
+            return;
+        case ND_FOR_COND: case ND_FOR_IN:
+            prescan_block(s->b, has_val, has_err);
+            return;
+        default:
+            return;
+    }
+}
+
+/* ==================== struct/enum/interface/trait/fn declaration ==================== */
+
+static Symbol *declare_fn_signature(Mod *m, Node *fn, const char *self_name) {
+    Symbol *sym = sym_new(SYM_FN, fn->str);
+    sym->is_method = fn->bval;
+    sym->owner_struct = fn->str2 ? xstrdup(fn->str2) : NULL;
+    sym->fn_node = fn;
+    for (size_t i = 0; i < fn->list.len; i++) {
+        Node *p = fn->list.items[i];
+        pv_push(&sym->param_names, xstrdup(p->str));
+        Type *pt = p->type_ann ? type_expr_to_type(m, p->type_ann, self_name) : type_fresh_var();
+        pv_push(&sym->param_types, pt);
+    }
+    if (fn->type_ann) {
+        sym->ret_type = type_expr_to_type(m, fn->type_ann, self_name);
+        if (fn->a) {
+            bool hv = false, he = false;
+            prescan_block(fn->a, &hv, &he);
+            sym->has_error_return = he;
+            if (he) {
+                diag_error(fn->file, fn->line, fn->col,
+                    "function '%s' has an explicit return type but also uses `return error(...)`; "
+                    "this draft implementation does not yet support mixing a declared return type "
+                    "with error returns in the same function", fn->str);
+            }
+        }
+    } else if (fn->a) {
+        bool hv = false, he = false;
+        prescan_block(fn->a, &hv, &he);
+        sym->has_error_return = he;
+        if (hv) sym->ret_type = type_fresh_var();
+        else if (he) sym->ret_type = type_prim(T_ERROR_T);
+        else sym->ret_type = type_prim(T_VOID);
+    } else {
+        /* signature only (interface/trait method), no body to inspect */
+        sym->ret_type = type_prim(T_VOID);
+    }
+    return sym;
+}
+
+static void declare_struct_shell(Mod *m, Node *sd) {
+    if (scope_lookup_local(m->global, sd->str)) {
+        diag_error(sd->file, sd->line, sd->col, "'%s' is already declared", sd->str);
+        return;
+    }
+    Symbol *sym = sym_new(SYM_STRUCT, sd->str);
+    StructInfo *si = xmalloc(sizeof(StructInfo));
+    si->name = xstrdup(sd->str);
+    pv_init(&si->field_names);
+    pv_init(&si->field_types);
+    pv_init(&si->methods);
+    pv_init(&si->conformances);
+    si->decl_node = sd;
+    sym->struct_info = si;
+    scope_define(m->global, sym);
+    pv_push(&m->out->structs, si);
+}
+
+static void fill_struct_body(Mod *m, Node *sd) {
+    Symbol *sym = scope_lookup_local(m->global, sd->str);
+    if (!sym || sym->kind != SYM_STRUCT) return;
+    StructInfo *si = sym->struct_info;
+    for (size_t i = 0; i < sd->list2.len; i++) {
+        Node *iface = sd->list2.items[i];
+        pv_push(&si->conformances, xstrdup(iface->str));
+    }
+    for (size_t i = 0; i < sd->list.len; i++) {
+        Node *member = sd->list.items[i];
+        if (member->kind == ND_FIELD_DECL) {
+            pv_push(&si->field_names, xstrdup(member->str));
+            pv_push(&si->field_types, type_expr_to_type(m, member->type_ann, NULL));
+        } else { /* ND_FN_DECL, a method */
+            Symbol *mfn = declare_fn_signature(m, member, sd->str);
+            pv_push(&si->methods, mfn);
+            pv_push(&m->out->functions, mfn);
+        }
+    }
+}
+
+static void fill_iface_or_trait(Mod *m, Node *decl) {
+    Symbol *sym = scope_lookup_local(m->global, decl->str);
+    if (!sym) return;
+    for (size_t i = 0; i < decl->list.len; i++) {
+        Symbol *sig = declare_fn_signature(m, decl->list.items[i], NULL);
+        pv_push(&sym->method_sigs, sig);
+    }
+}
+
+static void check_conformance(Mod *m, Node *sd) {
+    Symbol *sym = scope_lookup_local(m->global, sd->str);
+    if (!sym) return;
+    StructInfo *si = sym->struct_info;
+    for (size_t i = 0; i < si->conformances.len; i++) {
+        char *iface_name = si->conformances.items[i];
+        Symbol *iface = scope_lookup(m->global, iface_name);
+        if (!iface || (iface->kind != SYM_INTERFACE && iface->kind != SYM_TRAIT)) {
+            diag_error(sd->file, sd->line, sd->col, "'%s' is not an interface or trait", iface_name);
+            continue;
+        }
+        for (size_t j = 0; j < iface->method_sigs.len; j++) {
+            Symbol *want = iface->method_sigs.items[j];
+            bool found = false;
+            for (size_t k = 0; k < si->methods.len; k++) {
+                Symbol *have = si->methods.items[k];
+                if (strcmp(have->name, want->name) == 0 && have->param_types.len == want->param_types.len) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                diag_error(sd->file, sd->line, sd->col,
+                           "struct '%s' declares conformance to '%s' but does not implement method '%s'",
+                           sd->str, iface_name, want->name);
+            }
+        }
+    }
+}
+
+/* ==================== expression checking ==================== */
+
+static StructInfo *struct_info_for_type(Mod *m, Type *t) {
+    t = type_resolve(t);
+    if (t->tag != T_STRUCT) return NULL;
+    Symbol *sym = scope_lookup(m->global, t->name);
+    if (!sym || sym->kind != SYM_STRUCT) return NULL;
+    return sym->struct_info;
+}
+
+static bool struct_has_field(StructInfo *si, const char *name, Type **out_type) {
+    for (size_t i = 0; i < si->field_names.len; i++) {
+        if (strcmp((char *)si->field_names.items[i], name) == 0) {
+            if (out_type) *out_type = si->field_types.items[i];
+            return true;
+        }
+    }
+    return false;
+}
+static Symbol *struct_find_method(StructInfo *si, const char *name) {
+    for (size_t i = 0; i < si->methods.len; i++) {
+        Symbol *me = si->methods.items[i];
+        if (strcmp(me->name, name) == 0) return me;
+    }
+    return NULL;
+}
+
+static Type *check_args_against(Mod *m, Node *call, PtrVec *param_types, const char *fname, Scope *sc, CheckCtx *ctx) {
+    if (call->list.len != param_types->len) {
+        diag_error(call->file, call->line, call->col,
+                   "'%s' expects %zu argument%s but got %zu",
+                   fname, param_types->len, param_types->len == 1 ? "" : "s", call->list.len);
+    }
+    size_t n = call->list.len < param_types->len ? call->list.len : param_types->len;
+    for (size_t i = 0; i < n; i++) {
+        Node *arg = call->list.items[i];
+        Type *at = check_expr(m, arg, sc, ctx);
+        Type *pt = param_types->items[i];
+        if (!type_unify(pt, at)) {
+            diag_error(arg->file, arg->line, arg->col,
+                       "argument %zu to '%s': expected %s, found %s",
+                       i + 1, fname, type_display(pt), type_display(at));
+        }
+    }
+    /* still type-check extra/missing args as best-effort so later code doesn't crash */
+    for (size_t i = n; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+    return NULL;
+}
+
+/* array<T>/map<K,V> and a few other generics need dispatch based on the
+ * concrete type involved rather than a single fixed signature. */
+static bool is_generic_module_call(Symbol *mod_sym, const char *member) {
+    if (!mod_sym || !mod_sym->std_module_name) return false;
+    const char *mn = mod_sym->std_module_name;
+    if (strcmp(mn, "array") == 0) return true;
+    if (strcmp(mn, "map") == 0) return true;
+    if (strcmp(mn, "io") == 0) return strcmp(member, "println") == 0 || strcmp(member, "print") == 0 || strcmp(member, "eprintln") == 0;
+    if (strcmp(mn, "mem") == 0) return strcmp(member, "free") == 0;
+    return false;
+}
+
+static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char *member, Scope *sc, CheckCtx *ctx) {
+    const char *mn = mod_sym->std_module_name;
+    PtrVec *args = &call->list;
+
+    if (strcmp(mn, "array") == 0) {
+        if (strcmp(member, "new") == 0) {
+            if (args->len != 0) diag_error(call->file, call->line, call->col, "array::new() takes no arguments");
+            return type_array(type_fresh_var());
+        }
+        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std.array::%s requires an array argument", member); return type_prim(T_UNKNOWN); }
+        Type *arr_t = type_resolve(check_expr(m, args->items[0], sc, ctx));
+        if (arr_t->tag != T_ARRAY) {
+            diag_error(call->file, call->line, call->col, "std.array::%s expects an array, found %s", member, type_display(arr_t));
+            for (size_t i = 1; i < args->len; i++) check_expr(m, args->items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
+        Type *elem = arr_t->elem;
+        if (strcmp(member, "push") == 0) {
+            if (args->len != 2) diag_error(call->file, call->line, call->col, "array::push(arr, value) takes 2 arguments");
+            else { Type *vt = check_expr(m, args->items[1], sc, ctx); if (!type_unify(elem, vt)) diag_error(call->file, call->line, call->col, "cannot push %s into %s", type_display(vt), type_display(arr_t)); }
+            return type_prim(T_VOID);
+        }
+        if (strcmp(member, "pop") == 0) { if (args->len != 1) diag_error(call->file, call->line, call->col, "array::pop(arr) takes 1 argument"); return elem; }
+        if (strcmp(member, "len") == 0) { if (args->len != 1) diag_error(call->file, call->line, call->col, "array::len(arr) takes 1 argument"); return type_prim(T_INT); }
+        if (strcmp(member, "sort") == 0) {
+            if (args->len != 1) diag_error(call->file, call->line, call->col, "array::sort(arr) takes 1 argument");
+            if (!type_is_numeric(type_force_default(elem))) diag_error(call->file, call->line, call->col, "array::sort requires a numeric array (found %s)", type_display(arr_t));
+            return type_prim(T_VOID);
+        }
+        if (strcmp(member, "get") == 0) {
+            if (args->len != 2) diag_error(call->file, call->line, call->col, "array::get(arr, index) takes 2 arguments");
+            else { Type *it = check_expr(m, args->items[1], sc, ctx); if (!type_is_integer(type_force_default(it))) diag_error(call->file, call->line, call->col, "array index must be an integer, found %s", type_display(it)); }
+            return elem;
+        }
+        if (strcmp(member, "set") == 0) {
+            if (args->len != 3) diag_error(call->file, call->line, call->col, "array::set(arr, index, value) takes 3 arguments");
+            else {
+                Type *it = check_expr(m, args->items[1], sc, ctx);
+                if (!type_is_integer(type_force_default(it))) diag_error(call->file, call->line, call->col, "array index must be an integer, found %s", type_display(it));
+                Type *vt = check_expr(m, args->items[2], sc, ctx);
+                if (!type_unify(elem, vt)) diag_error(call->file, call->line, call->col, "cannot assign %s into %s", type_display(vt), type_display(arr_t));
+            }
+            return type_prim(T_VOID);
+        }
+        diag_error(call->file, call->line, call->col, "unknown std.array function '%s'", member);
+        return type_prim(T_UNKNOWN);
+    }
+
+    if (strcmp(mn, "map") == 0) {
+        if (strcmp(member, "new") == 0) {
+            if (args->len != 0) diag_error(call->file, call->line, call->col, "map::new() takes no arguments");
+            return type_map(type_prim(T_STRING), type_fresh_var());
+        }
+        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std.map::%s requires a map argument", member); return type_prim(T_UNKNOWN); }
+        Type *map_t = type_resolve(check_expr(m, args->items[0], sc, ctx));
+        if (map_t->tag != T_MAP) {
+            diag_error(call->file, call->line, call->col, "std.map::%s expects a map, found %s", member, type_display(map_t));
+            for (size_t i = 1; i < args->len; i++) check_expr(m, args->items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
+        Type *val = map_t->elem;
+        if (strcmp(member, "set") == 0) {
+            if (args->len != 3) diag_error(call->file, call->line, call->col, "map::set(map, key, value) takes 3 arguments");
+            else {
+                Type *kt = check_expr(m, args->items[1], sc, ctx);
+                if (!type_unify(kt, type_prim(T_STRING))) diag_error(call->file, call->line, call->col, "map keys must be strings, found %s", type_display(kt));
+                Type *vt = check_expr(m, args->items[2], sc, ctx);
+                if (!type_unify(val, vt)) diag_error(call->file, call->line, call->col, "cannot store %s in %s", type_display(vt), type_display(map_t));
+            }
+            return type_prim(T_VOID);
+        }
+        if (strcmp(member, "get") == 0) {
+            if (args->len != 2) diag_error(call->file, call->line, call->col, "map::get(map, key) takes 2 arguments");
+            else { Type *kt = check_expr(m, args->items[1], sc, ctx); if (!type_unify(kt, type_prim(T_STRING))) diag_error(call->file, call->line, call->col, "map keys must be strings, found %s", type_display(kt)); }
+            return val;
+        }
+        if (strcmp(member, "has") == 0) {
+            if (args->len != 2) diag_error(call->file, call->line, call->col, "map::has(map, key) takes 2 arguments");
+            else check_expr(m, args->items[1], sc, ctx);
+            return type_prim(T_BOOL);
+        }
+        if (strcmp(member, "len") == 0) { if (args->len != 1) diag_error(call->file, call->line, call->col, "map::len(map) takes 1 argument"); return type_prim(T_INT); }
+        diag_error(call->file, call->line, call->col, "unknown std.map function '%s'", member);
+        return type_prim(T_UNKNOWN);
+    }
+
+    if (strcmp(mn, "io") == 0) {
+        if (args->len != 1) { diag_error(call->file, call->line, call->col, "io::%s takes exactly 1 argument", member); return type_prim(T_VOID); }
+        Type *at = type_force_default(check_expr(m, args->items[0], sc, ctx));
+        if (!(at->tag == T_STRING || type_is_numeric(at) || at->tag == T_BOOL || at->tag == T_CHAR || at->tag == T_ENUM)) {
+            diag_error(call->file, call->line, call->col, "io::%s does not support values of type %s", member, type_display(at));
+        }
+        return type_prim(T_VOID);
+    }
+
+    if (strcmp(mn, "mem") == 0) { /* free */
+        if (args->len != 1) { diag_error(call->file, call->line, call->col, "mem::free takes exactly 1 argument"); return type_prim(T_VOID); }
+        Type *at = type_resolve(check_expr(m, args->items[0], sc, ctx));
+        if (at->tag != T_POINTER) diag_error(call->file, call->line, call->col, "mem::free expects a pointer, found %s", type_display(at));
+        return type_prim(T_VOID);
+    }
+
+    diag_error(call->file, call->line, call->col, "unknown generic std function '%s::%s'", mn, member);
+    return type_prim(T_UNKNOWN);
+}
+
+static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
+    Node *callee = call->a;
+
+    if (callee->kind == ND_IDENT) {
+        if (strcmp(callee->str, "error") == 0) {
+            if (call->list.len != 1) diag_error(call->file, call->line, call->col, "error(message) takes exactly 1 argument");
+            else { Type *mt = check_expr(m, call->list.items[0], sc, ctx); if (!type_unify(mt, type_prim(T_STRING))) diag_error(call->file, call->line, call->col, "error() expects a string message, found %s", type_display(mt)); }
+            return type_prim(T_ERROR_T);
+        }
+        Symbol *sym = scope_lookup(sc, callee->str);
+        if (!sym) { diag_error(callee->file, callee->line, callee->col, "undefined function or type '%s'", callee->str); for (size_t i=0;i<call->list.len;i++) check_expr(m, call->list.items[i], sc, ctx); return type_prim(T_UNKNOWN); }
+        if (sym->kind == SYM_STRUCT) {
+            StructInfo *si = sym->struct_info;
+            if (call->list.len != si->field_names.len) {
+                diag_error(call->file, call->line, call->col, "struct '%s' takes %zu field value%s but got %zu",
+                           sym->name, si->field_names.len, si->field_names.len == 1 ? "" : "s", call->list.len);
+            }
+            size_t n = call->list.len < si->field_names.len ? call->list.len : si->field_names.len;
+            for (size_t i = 0; i < n; i++) {
+                Node *arg = call->list.items[i];
+                Type *at = check_expr(m, arg, sc, ctx);
+                Type *ft = si->field_types.items[i];
+                if (!type_unify(ft, at)) diag_error(arg->file, arg->line, arg->col, "field '%s.%s' expects %s, found %s",
+                                                     sym->name, (char *)si->field_names.items[i], type_display(ft), type_display(at));
+            }
+            for (size_t i = n; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            call->bval = true; /* marks: this ND_CALL is a struct construction */
+            call->sema_ref = si;
+            return type_struct_named(sym->name);
+        }
+        if (sym->kind == SYM_FN) {
+            check_args_against(m, call, &sym->param_types, sym->name, sc, ctx);
+            call->sema_ref = sym;
+            return sym->ret_type;
+        }
+        diag_error(callee->file, callee->line, callee->col, "'%s' is not callable", callee->str);
+        return type_prim(T_UNKNOWN);
+    }
+
+    if (callee->kind == ND_NS_ACCESS) {
+        Node *base = callee->a;
+        Type *base_t = check_expr(m, base, sc, ctx); (void)base_t;
+        Symbol *mod_sym = (Symbol *)base->sema_ref;
+        if (!mod_sym || mod_sym->kind != SYM_MODULE) {
+            diag_error(callee->file, callee->line, callee->col, "'%s' is not a namespace", base->str ? base->str : "?");
+            for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
+        if (mod_sym->is_c_module) {
+            /* raw C interop: best-effort - accept and check nothing about
+             * argument types (we don't have C signatures), result is a
+             * free type variable that adapts to whatever context expects. */
+            for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            return type_fresh_var();
+        }
+        if (is_generic_module_call(mod_sym, callee->str)) {
+            return check_generic_call(m, call, mod_sym, callee->str, sc, ctx);
+        }
+        Symbol *fn = scope_lookup_local(mod_sym->module_scope, callee->str);
+        if (!fn) {
+            diag_error(callee->file, callee->line, callee->col, "no function '%s' in '%s'", callee->str, mod_sym->name);
+            for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
+        char qualified[256];
+        snprintf(qualified, sizeof(qualified), "%s::%s", mod_sym->name, callee->str);
+        check_args_against(m, call, &fn->param_types, qualified, sc, ctx);
+        return fn->ret_type;
+    }
+
+    if (callee->kind == ND_FIELD_ACCESS) {
+        Node *base = callee->a;
+        Type *base_t = type_resolve(check_expr(m, base, sc, ctx));
+        StructInfo *si = struct_info_for_type(m, base_t);
+        if (!si) {
+            diag_error(callee->file, callee->line, callee->col, "cannot call method '%s' on non-struct type %s", callee->str, type_display(base_t));
+            for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
+        Symbol *me = struct_find_method(si, callee->str);
+        if (!me) {
+            diag_error(callee->file, callee->line, callee->col, "struct '%s' has no method '%s'", si->name, callee->str);
+            for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
+        char qualified[256];
+        snprintf(qualified, sizeof(qualified), "%s.%s", si->name, callee->str);
+        check_args_against(m, call, &me->param_types, qualified, sc, ctx);
+        call->sema_ref = me;
+        return me->ret_type;
+    }
+
+    diag_error(callee->file, callee->line, callee->col, "expression is not callable");
+    for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+    return type_prim(T_UNKNOWN);
+}
+
+static Type *check_binary(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
+    Type *lt = check_expr(m, e->a, sc, ctx);
+    Type *rt = check_expr(m, e->b, sc, ctx);
+    const char *op = e->str;
+
+    if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+        if (!type_unify(lt, type_prim(T_BOOL))) diag_error(e->a->file, e->a->line, e->a->col, "'%s' requires a bool operand, found %s", op, type_display(lt));
+        if (!type_unify(rt, type_prim(T_BOOL))) diag_error(e->b->file, e->b->line, e->b->col, "'%s' requires a bool operand, found %s", op, type_display(rt));
+        return type_prim(T_BOOL);
+    }
+    if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+        if (!type_unify(lt, rt)) diag_error(e->file, e->line, e->col, "cannot compare %s with %s", type_display(lt), type_display(rt));
+        return type_prim(T_BOOL);
+    }
+    if (strcmp(op, "<") == 0 || strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0) {
+        if (!type_unify(lt, rt)) { diag_error(e->file, e->line, e->col, "cannot compare %s with %s", type_display(lt), type_display(rt)); return type_prim(T_BOOL); }
+        Type *r = type_force_default(lt);
+        if (!type_is_numeric(r)) diag_error(e->file, e->line, e->col, "'%s' requires numeric operands, found %s", op, type_display(r));
+        return type_prim(T_BOOL);
+    }
+    if (strcmp(op, "+") == 0) {
+        Type *lr = type_resolve(lt), *rr = type_resolve(rt);
+        if (lr->tag == T_STRING || rr->tag == T_STRING) {
+            if (!type_unify(lt, type_prim(T_STRING)) || !type_unify(rt, type_prim(T_STRING)))
+                diag_error(e->file, e->line, e->col, "'+' between %s and %s is not supported", type_display(lt), type_display(rt));
+            return type_prim(T_STRING);
+        }
+        if (!type_unify(lt, rt)) { diag_error(e->file, e->line, e->col, "type mismatch in '+': %s vs %s", type_display(lt), type_display(rt)); return type_prim(T_UNKNOWN); }
+        Type *r = type_force_default(lt);
+        if (!type_is_numeric(r)) diag_error(e->file, e->line, e->col, "'+' requires numeric or string operands, found %s", type_display(r));
+        return r;
+    }
+    /* - * / % */
+    if (!type_unify(lt, rt)) { diag_error(e->file, e->line, e->col, "type mismatch in '%s': %s vs %s", op, type_display(lt), type_display(rt)); return type_prim(T_UNKNOWN); }
+    Type *r = type_force_default(lt);
+    if (!type_is_numeric(r)) diag_error(e->file, e->line, e->col, "'%s' requires numeric operands, found %s", op, type_display(r));
+    return r;
+}
+
+static Type *check_unary(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
+    const char *op = e->str;
+    if (strcmp(op, "&") == 0) {
+        Type *inner = check_expr(m, e->a, sc, ctx);
+        return type_pointer(inner);
+    }
+    Type *t = check_expr(m, e->a, sc, ctx);
+    if (strcmp(op, "-") == 0) {
+        Type *r = type_force_default(t);
+        if (!type_is_numeric(r)) diag_error(e->file, e->line, e->col, "unary '-' requires a numeric operand, found %s", type_display(r));
+        return t;
+    }
+    if (strcmp(op, "!") == 0) {
+        if (!type_unify(t, type_prim(T_BOOL))) diag_error(e->file, e->line, e->col, "unary '!' requires a bool operand, found %s", type_display(t));
+        return type_prim(T_BOOL);
+    }
+    if (strcmp(op, "*") == 0) {
+        Type *r = type_resolve(t);
+        if (r->tag != T_POINTER) { diag_error(e->file, e->line, e->col, "cannot dereference non-pointer type %s", type_display(r)); return type_prim(T_UNKNOWN); }
+        return r->elem;
+    }
+    return type_prim(T_UNKNOWN);
+}
+
+static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
+    Type *result;
+    switch (e->kind) {
+        case ND_INT_LIT: result = type_fresh_var(); break;
+        case ND_FLOAT_LIT: result = type_fresh_var_default(type_prim(T_FLOAT)); break;
+        case ND_STRING_LIT: result = type_prim(T_STRING); break;
+        case ND_CHAR_LIT: result = type_prim(T_CHAR); break;
+        case ND_BOOL_LIT: result = type_prim(T_BOOL); break;
+        case ND_NULL_LIT: result = type_prim(T_NULL); break;
+
+        case ND_IDENT: {
+            Symbol *sym = scope_lookup(sc, e->str);
+            if (sym) {
+                if (sym->kind == SYM_VAR) { e->sema_ref = sym; result = sym->type; break; }
+                if (sym->kind == SYM_MODULE) { e->sema_ref = sym; result = type_prim(T_VOID); break; }
+                if (sym->kind == SYM_ENUM) { e->sema_ref = sym; result = type_prim(T_VOID); break; }
+                diag_error(e->file, e->line, e->col, "'%s' is not a value", e->str);
+                result = type_prim(T_UNKNOWN);
+                break;
+            }
+            if (ctx->current_struct) {
+                Type *ft = NULL;
+                if (struct_has_field(ctx->current_struct, e->str, &ft)) {
+                    e->bval = true; /* implicit self.field access */
+                    result = ft;
+                    break;
+                }
+            }
+            diag_error(e->file, e->line, e->col, "undefined identifier '%s'", e->str);
+            result = type_prim(T_UNKNOWN);
+            break;
+        }
+
+        case ND_ARRAY_LIT: {
+            if (e->list.len == 0) { result = type_array(type_fresh_var()); break; }
+            Type *elem = check_expr(m, e->list.items[0], sc, ctx);
+            for (size_t i = 1; i < e->list.len; i++) {
+                Node *it = e->list.items[i];
+                Type *it_t = check_expr(m, it, sc, ctx);
+                if (!type_unify(elem, it_t)) diag_error(it->file, it->line, it->col, "array element type mismatch: expected %s, found %s", type_display(elem), type_display(it_t));
+            }
+            result = type_array(elem);
+            break;
+        }
+
+        case ND_BINARY: result = check_binary(m, e, sc, ctx); break;
+        case ND_UNARY: result = check_unary(m, e, sc, ctx); break;
+        case ND_CALL: result = check_call(m, e, sc, ctx); break;
+
+        case ND_INDEX: {
+            Type *base_t = type_resolve(check_expr(m, e->a, sc, ctx));
+            Type *idx_t = type_force_default(check_expr(m, e->b, sc, ctx));
+            if (!type_is_integer(idx_t)) diag_error(e->b->file, e->b->line, e->b->col, "array index must be an integer, found %s", type_display(idx_t));
+            if (base_t->tag == T_ARRAY) { result = base_t->elem; break; }
+            if (base_t->tag == T_STRING) { result = type_prim(T_CHAR); break; }
+            diag_error(e->file, e->line, e->col, "cannot index into type %s", type_display(base_t));
+            result = type_prim(T_UNKNOWN);
+            break;
+        }
+
+        case ND_FIELD_ACCESS: {
+            Type *base_t = type_resolve(check_expr(m, e->a, sc, ctx));
+            StructInfo *si = struct_info_for_type(m, base_t);
+            if (!si) { diag_error(e->file, e->line, e->col, "cannot access field '%s' on non-struct type %s", e->str, type_display(base_t)); result = type_prim(T_UNKNOWN); break; }
+            Type *ft = NULL;
+            if (struct_has_field(si, e->str, &ft)) { result = ft; break; }
+            diag_error(e->file, e->line, e->col, "struct '%s' has no field '%s'", si->name, e->str);
+            result = type_prim(T_UNKNOWN);
+            break;
+        }
+
+        case ND_NS_ACCESS: {
+            Node *base = e->a;
+            Type *base_t = check_expr(m, base, sc, ctx);
+            Symbol *base_sym = (Symbol *)base->sema_ref;
+            if (base_sym && base_sym->kind == SYM_ENUM) {
+                for (size_t i = 0; i < base_sym->enum_variants.len; i++) {
+                    if (strcmp((char *)base_sym->enum_variants.items[i], e->str) == 0) { result = type_enum_named(base_sym->name); goto done; }
+                }
+                diag_error(e->file, e->line, e->col, "enum '%s' has no variant '%s'", base_sym->name, e->str);
+                result = type_prim(T_UNKNOWN);
+                break;
+            }
+            diag_error(e->file, e->line, e->col, "'::%s' is only supported as part of a call or enum variant reference", e->str);
+            (void)base_t;
+            result = type_prim(T_UNKNOWN);
+            break;
+        }
+
+        case ND_IMPORT: case ND_CIMPORT:
+            diag_error(e->file, e->line, e->col, "@import/@c can only appear as the initializer of a top-level const/let");
+            result = type_prim(T_UNKNOWN);
+            break;
+
+        default:
+            diag_error(e->file, e->line, e->col, "internal error: unhandled expression kind %d", e->kind);
+            result = type_prim(T_UNKNOWN);
+            break;
+    }
+done:
+    e->sema_type = result;
+    return result;
+}
+
+/* ==================== statement checking ==================== */
+
+static bool is_assignable(Node *e) {
+    if (e->kind == ND_IDENT || e->kind == ND_FIELD_ACCESS || e->kind == ND_INDEX) return true;
+    if (e->kind == ND_UNARY && strcmp(e->str, "*") == 0) return true;
+    return false;
+}
+
+static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx) {
+    switch (s->kind) {
+        case ND_LET: {
+            Type *init_t = check_expr(m, s->a, sc, ctx);
+            Type *final_t;
+            if (s->type_ann) {
+                final_t = type_expr_to_type(m, s->type_ann, NULL);
+                if (!type_unify(final_t, init_t)) diag_error(s->file, s->line, s->col, "cannot initialize '%s' of type %s with value of type %s", s->str, type_display(final_t), type_display(init_t));
+            } else {
+                final_t = init_t;
+            }
+            Symbol *var = sym_new(SYM_VAR, s->str);
+            var->type = final_t;
+            var->is_const = s->bval;
+            scope_define(sc, var);
+            s->sema_type = final_t;
+            s->sema_ref = var;
+            break;
+        }
+        case ND_ASSIGN: {
+            if (!is_assignable(s->a)) { diag_error(s->a->file, s->a->line, s->a->col, "left-hand side of assignment is not assignable"); check_expr(m, s->a, sc, ctx); check_expr(m, s->b, sc, ctx); break; }
+            Type *lt = check_expr(m, s->a, sc, ctx);
+            if (s->a->kind == ND_IDENT) {
+                Symbol *sym = (Symbol *)s->a->sema_ref;
+                if (sym && sym->kind == SYM_VAR && sym->is_const) diag_error(s->file, s->line, s->col, "cannot assign to const '%s'", sym->name);
+            }
+            Type *rt = check_expr(m, s->b, sc, ctx);
+            if (strcmp(s->str, "=") == 0) {
+                if (!type_unify(lt, rt)) diag_error(s->file, s->line, s->col, "cannot assign %s to %s", type_display(rt), type_display(lt));
+            } else {
+                Type *ltr = type_resolve(lt);
+                if (ltr->tag == T_STRING && strcmp(s->str, "+=") == 0) {
+                    if (!type_unify(rt, type_prim(T_STRING))) diag_error(s->file, s->line, s->col, "'+=' on a string requires a string, found %s", type_display(rt));
+                } else {
+                    if (!type_unify(lt, rt)) diag_error(s->file, s->line, s->col, "type mismatch in '%s': %s vs %s", s->str, type_display(lt), type_display(rt));
+                    Type *ltr2 = type_force_default(lt);
+                    if (!type_is_numeric(ltr2)) diag_error(s->file, s->line, s->col, "'%s' requires numeric operands, found %s", s->str, type_display(ltr2));
+                }
+            }
+            break;
+        }
+        case ND_EXPR_STMT:
+            check_expr(m, s->a, sc, ctx);
+            break;
+        case ND_IF: {
+            Type *ct = check_expr(m, s->a, sc, ctx);
+            if (!type_unify(ct, type_prim(T_BOOL))) diag_error(s->a->file, s->a->line, s->a->col, "if-condition must be bool, found %s", type_display(ct));
+            check_block(m, s->b, sc, ctx);
+            if (s->c) {
+                if (s->c->kind == ND_IF) check_stmt(m, s->c, sc, ctx);
+                else check_block(m, s->c, sc, ctx);
+            }
+            break;
+        }
+        case ND_FOR_COND: {
+            Type *ct = check_expr(m, s->a, sc, ctx);
+            if (!type_unify(ct, type_prim(T_BOOL))) diag_error(s->a->file, s->a->line, s->a->col, "for-condition must be bool, found %s", type_display(ct));
+            check_block(m, s->b, sc, ctx);
+            break;
+        }
+        case ND_FOR_IN: {
+            Type *it_t = type_resolve(check_expr(m, s->a, sc, ctx));
+            Type *elem_t;
+            if (it_t->tag == T_ARRAY) elem_t = it_t->elem;
+            else if (it_t->tag == T_STRING) elem_t = type_prim(T_CHAR);
+            else { diag_error(s->a->file, s->a->line, s->a->col, "for-in requires an array or string, found %s", type_display(it_t)); elem_t = type_prim(T_UNKNOWN); }
+            Scope *body_sc = scope_new(sc);
+            Symbol *var = sym_new(SYM_VAR, s->str);
+            var->type = elem_t;
+            scope_define(body_sc, var);
+            for (size_t i = 0; i < s->b->list.len; i++) check_stmt(m, s->b->list.items[i], body_sc, ctx);
+            break;
+        }
+        case ND_RETURN: {
+            if (s->a) {
+                if (call_is_error_ctor(s->a)) {
+                    check_expr(m, s->a, sc, ctx);
+                    if (!type_unify(ctx->fn_ret_type, type_prim(T_ERROR_T)) && type_resolve(ctx->fn_ret_type)->tag != T_ERROR_T) {
+                        /* only functions with error-inclusive inferred return type reach here; nothing further to check */
+                    }
+                } else {
+                    Type *rt = check_expr(m, s->a, sc, ctx);
+                    if (!type_unify(ctx->fn_ret_type, rt)) diag_error(s->file, s->line, s->col, "return type mismatch: function returns %s, found %s", type_display(ctx->fn_ret_type), type_display(rt));
+                }
+            } else {
+                if (!type_unify(ctx->fn_ret_type, type_prim(T_VOID)) && type_resolve(ctx->fn_ret_type)->tag != T_ERROR_T) {
+                    diag_error(s->file, s->line, s->col, "bare return in a function that returns %s", type_display(ctx->fn_ret_type));
+                }
+            }
+            break;
+        }
+        default:
+            diag_error(s->file, s->line, s->col, "internal error: unhandled statement kind %d", s->kind);
+            break;
+    }
+}
+
+static void check_block(Mod *m, Node *block, Scope *parent, CheckCtx *ctx) {
+    Scope *inner = scope_new(parent);
+    for (size_t i = 0; i < block->list.len; i++) check_stmt(m, block->list.items[i], inner, ctx);
+}
+
+/* ==================== top level ==================== */
+
+static void check_fn_body(Mod *m, Symbol *fn) {
+    if (!fn->fn_node->a) return; /* signature only (interface/trait) */
+    Scope *fn_scope = scope_new(m->global);
+    for (size_t i = 0; i < fn->param_names.len; i++) {
+        Symbol *p = sym_new(SYM_VAR, fn->param_names.items[i]);
+        p->type = fn->param_types.items[i];
+        scope_define(fn_scope, p);
+    }
+    CheckCtx ctx;
+    ctx.fn_ret_type = fn->ret_type;
+    ctx.current_struct = NULL;
+    if (fn->is_method && fn->owner_struct) {
+        Symbol *owner = scope_lookup(m->global, fn->owner_struct);
+        if (owner && owner->kind == SYM_STRUCT) ctx.current_struct = owner->struct_info;
+    }
+    for (size_t i = 0; i < fn->fn_node->a->list.len; i++) check_stmt(m, fn->fn_node->a->list.items[i], fn_scope, &ctx);
+}
+
+static void handle_top_level_import(Mod *m, Node *let_node) {
+    Node *imp = let_node->a;
+    Symbol *mod;
+    if (imp->kind == ND_IMPORT) {
+        if (strcmp(imp->str, "std") == 0) {
+            diag_error(imp->file, imp->line, imp->col, "@import(\"std\") (bulk import) has been removed; import individual modules like @import(\"std.io\") instead");
+            mod = sym_new(SYM_MODULE, let_node->str);
+            mod->module_scope = scope_new(NULL);
+        } else if (strncmp(imp->str, "std.", 4) == 0) {
+            mod = builtins_lookup_std_module(imp->str);
+            if (!mod) {
+                diag_error(imp->file, imp->line, imp->col, "unknown standard library module '%s'", imp->str);
+                mod = sym_new(SYM_MODULE, let_node->str);
+                mod->module_scope = scope_new(NULL);
+            } else {
+                bool already = false;
+                for (size_t i = 0; i < m->out->used_std_modules.len; i++)
+                    if (strcmp((char *)m->out->used_std_modules.items[i], mod->std_module_name) == 0) already = true;
+                if (!already) pv_push(&m->out->used_std_modules, xstrdup(mod->std_module_name));
+            }
+        } else {
+            /* local .x file import: the loader already parsed and merged
+             * this file's top-level items into the single global scope
+             * (see loader.c), so the module simply forwards lookups
+             * there. This means local-file imports don't get their own
+             * isolated namespace in this draft (a name declared in any
+             * loaded file is reachable both unqualified and via any
+             * alias) - documented as a v0 simplification in the README. */
+            mod = sym_new(SYM_MODULE, let_node->str);
+            mod->module_scope = m->global;
+        }
+    } else { /* ND_CIMPORT */
+        mod = sym_new(SYM_MODULE, let_node->str);
+        mod->module_scope = scope_new(NULL);
+        mod->is_c_module = true;
+        mod->c_header = xstrdup(imp->str);
+        bool already = false;
+        for (size_t i = 0; i < m->out->c_headers.len; i++)
+            if (strcmp((char *)m->out->c_headers.items[i], imp->str) == 0) already = true;
+        if (!already) pv_push(&m->out->c_headers, xstrdup(imp->str));
+    }
+    mod->name = xstrdup(let_node->str);
+    scope_define(m->global, mod);
+    let_node->sema_ref = mod;
+}
+
+SemaResult sema_analyze(Node *program) {
+    SemaResult out;
+    pv_init(&out.structs);
+    pv_init(&out.functions);
+    pv_init(&out.enums);
+    pv_init(&out.globals);
+    pv_init(&out.global_inits);
+    pv_init(&out.c_headers);
+    pv_init(&out.used_std_modules);
+    out.global_scope = scope_new(NULL);
+    out.ok = true;
+
+    Mod m; m.out = &out; m.global = out.global_scope;
+
+    /* pass 1a: imports (so functions can reference module aliases) */
+    for (size_t i = 0; i < program->list.len; i++) {
+        Node *item = program->list.items[i];
+        if (item->kind == ND_LET && item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT)) {
+            handle_top_level_import(&m, item);
+        }
+    }
+
+    /* pass 1b: struct/enum/interface/trait/fn shells */
+    for (size_t i = 0; i < program->list.len; i++) {
+        Node *item = program->list.items[i];
+        switch (item->kind) {
+            case ND_STRUCT_DECL: declare_struct_shell(&m, item); break;
+            case ND_ENUM_DECL: {
+                Symbol *sym = sym_new(SYM_ENUM, item->str);
+                for (size_t j = 0; j < item->list.len; j++) pv_push(&sym->enum_variants, xstrdup(((Node *)item->list.items[j])->str));
+                scope_define(m.global, sym);
+                pv_push(&out.enums, sym);
+                break;
+            }
+            case ND_INTERFACE_DECL: { Symbol *sym = sym_new(SYM_INTERFACE, item->str); scope_define(m.global, sym); break; }
+            case ND_TRAIT_DECL: { Symbol *sym = sym_new(SYM_TRAIT, item->str); scope_define(m.global, sym); break; }
+            case ND_FN_DECL: {
+                if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->str); break; }
+                Symbol *fn = declare_fn_signature(&m, item, NULL);
+                scope_define(m.global, fn);
+                pv_push(&out.functions, fn);
+                break;
+            }
+            case ND_USE_DECL: {
+                Symbol *target = scope_lookup(m.global, item->str);
+                if (!target) diag_error(item->file, item->line, item->col, "'use %s as %s': '%s' is not defined", item->str, item->str2, item->str);
+                else scope_define(m.global, target); /* re-register under str2 below */
+                if (target) {
+                    /* register a shallow alias symbol under the new name */
+                    Symbol *alias = target; /* share the same Symbol; name lookups use table key, not sym->name, so add another entry with new lookup name */
+                    Symbol *wrapper = sym_new(alias->kind, item->str2);
+                    *wrapper = *alias;
+                    wrapper->name = xstrdup(item->str2);
+                    scope_define(m.global, wrapper);
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+
+    /* pass 2: fill struct fields/methods, interface/trait signatures */
+    for (size_t i = 0; i < program->list.len; i++) {
+        Node *item = program->list.items[i];
+        if (item->kind == ND_STRUCT_DECL) fill_struct_body(&m, item);
+        else if (item->kind == ND_INTERFACE_DECL || item->kind == ND_TRAIT_DECL) fill_iface_or_trait(&m, item);
+    }
+    for (size_t i = 0; i < program->list.len; i++) {
+        Node *item = program->list.items[i];
+        if (item->kind == ND_STRUCT_DECL) check_conformance(&m, item);
+    }
+
+    /* pass 3: check all function/method bodies */
+    for (size_t i = 0; i < out.functions.len; i++) check_fn_body(&m, out.functions.items[i]);
+
+    /* pass 3b: remaining top-level let/const (non-import initializers) */
+    CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL;
+    for (size_t i = 0; i < program->list.len; i++) {
+        Node *item = program->list.items[i];
+        if (item->kind == ND_LET && !(item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT))) {
+            Type *init_t = check_expr(&m, item->a, m.global, &top_ctx);
+            Type *final_t = item->type_ann ? type_expr_to_type(&m, item->type_ann, NULL) : init_t;
+            if (item->type_ann && !type_unify(final_t, init_t)) diag_error(item->file, item->line, item->col, "cannot initialize '%s' of type %s with value of type %s", item->str, type_display(final_t), type_display(init_t));
+            Symbol *var = sym_new(SYM_VAR, item->str);
+            var->type = final_t;
+            var->is_const = item->bval;
+            scope_define(m.global, var);
+            item->sema_type = final_t;
+            item->sema_ref = var;
+            pv_push(&out.globals, var);
+            pv_push(&out.global_inits, item);
+        }
+    }
+
+    /* pass 4: finalize inference */
+    type_default_all_unbound();
+
+    out.ok = !diag_has_errors();
+    return out;
+}
