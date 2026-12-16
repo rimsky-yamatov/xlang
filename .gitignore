@@ -1,0 +1,8 @@
+/x
+/x.exe
+/build/
+/build-self/
+/build-win/
+/toolchain/
+*.o
+*.obj
