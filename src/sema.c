@@ -47,6 +47,10 @@ static Symbol *sym_new(SymKind kind, const char *name) {
     s->struct_info = NULL;
     pv_init(&s->enum_variants);
     pv_init(&s->method_sigs);
+    s->is_generic = false;
+    pv_init(&s->generic_params);
+    pv_init(&s->instance_keys);
+    pv_init(&s->instances);
     s->module_scope = NULL;
     s->is_c_module = false;
     s->c_header = NULL;
@@ -99,6 +103,8 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
         return self_name ? type_struct_named(self_name) : type_prim(T_SELF);
     }
     switch (te->tek) {
+        case TY_RESOLVED:
+            return (Type *)te->sema_type;
         case TY_POINTER:
             return type_pointer(type_expr_to_type(m, te->a, self_name));
         case TY_GENERIC: {
@@ -459,6 +465,102 @@ static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char 
     return type_prim(T_UNKNOWN);
 }
 
+/* ---------- generic functions (monomorphization) ---------- */
+
+/* Binds type parameters by matching a parameter's type expression against
+ * the type of the argument passed for it. */
+static void tp_bind(Node *te, Type *at, PtrVec *names, Type **binds) {
+    if (!te) return;
+    at = type_resolve(at);
+    if (te->tek == TY_NAMED) {
+        for (size_t i = 0; i < names->len; i++)
+            if (strcmp((char *)names->items[i], te->str) == 0) { if (!binds[i]) binds[i] = at; return; }
+        return;
+    }
+    if (te->tek == TY_POINTER) { if (at->tag == T_POINTER) tp_bind(te->a, at->elem, names, binds); return; }
+    if (te->tek == TY_GENERIC) {
+        if (strcmp(te->str, "array") == 0 && at->tag == T_ARRAY && te->list.len == 1)
+            tp_bind(te->list.items[0], at->elem, names, binds);
+        else if (strcmp(te->str, "map") == 0 && at->tag == T_MAP && te->list.len == 2) {
+            tp_bind(te->list.items[0], at->key, names, binds);
+            tp_bind(te->list.items[1], at->elem, names, binds);
+        }
+    }
+}
+
+/* Replaces every use of a type parameter inside a cloned function with
+ * the concrete type it was instantiated with. */
+static void tp_subst(Node *n, PtrVec *names, Type **binds) {
+    if (!n) return;
+    if (n->kind == ND_TYPE && n->tek == TY_NAMED && n->str) {
+        for (size_t i = 0; i < names->len; i++)
+            if (strcmp((char *)names->items[i], n->str) == 0) { n->tek = TY_RESOLVED; n->sema_type = binds[i]; return; }
+    }
+    tp_subst(n->a, names, binds); tp_subst(n->b, names, binds); tp_subst(n->c, names, binds);
+    tp_subst(n->type_ann, names, binds);
+    for (size_t i = 0; i < n->list.len; i++) tp_subst(n->list.items[i], names, binds);
+    for (size_t i = 0; i < n->list2.len; i++) tp_subst(n->list2.items[i], names, binds);
+}
+
+static void mangle_type_into(StrBuf *sb, Type *t) {
+    const char *d = type_display(t);
+    for (const char *c = d; *c; c++) {
+        bool ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9');
+        sb_append_char(sb, ok ? *c : '_');
+    }
+}
+
+static Type *check_generic_fn_call(Mod *m, Node *call, Symbol *gen, Scope *sc, CheckCtx *ctx) {
+    Node *callee = call->a;
+    Node *decl = gen->fn_node;
+    size_t np = gen->generic_params.len;
+    if (call->list.len != decl->list.len) {
+        diag_error(call->file, call->line, call->col, "function '%s' takes %zu argument%s but got %zu",
+                   gen->name, decl->list.len, decl->list.len == 1 ? "" : "s", call->list.len);
+        for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+        return type_prim(T_UNKNOWN);
+    }
+    Type **binds = xmalloc(sizeof(Type *) * (np ? np : 1));
+    for (size_t i = 0; i < np; i++) binds[i] = NULL;
+    for (size_t i = 0; i < call->list.len; i++) {
+        Type *at = check_expr(m, call->list.items[i], sc, ctx);
+        Node *p = decl->list.items[i];
+        if (p->type_ann) tp_bind(p->type_ann, at, &gen->generic_params, binds);
+    }
+    for (size_t i = 0; i < np; i++) {
+        if (!binds[i]) {
+            diag_error(call->file, call->line, call->col, "cannot infer type parameter '%s' of '%s' from the arguments",
+                       (char *)gen->generic_params.items[i], gen->name);
+            free(binds);
+            return type_prim(T_UNKNOWN);
+        }
+        binds[i] = type_force_default(binds[i]);
+    }
+    StrBuf key; sb_init(&key);
+    sb_append(&key, gen->name);
+    for (size_t i = 0; i < np; i++) { sb_append(&key, "__"); mangle_type_into(&key, binds[i]); }
+
+    Symbol *inst = NULL;
+    for (size_t i = 0; i < gen->instance_keys.len; i++)
+        if (strcmp((char *)gen->instance_keys.items[i], key.data) == 0) { inst = gen->instances.items[i]; break; }
+    if (!inst) {
+        Node *clone = node_clone(decl);
+        clone->str = xstrdup(key.data);
+        pv_init(&clone->list2);          /* the instance has no type parameters */
+        tp_subst(clone, &gen->generic_params, binds);
+        inst = declare_fn_signature(m, clone, NULL);
+        scope_define(m->global, inst);
+        pv_push(&m->out->functions, inst);   /* body is checked by the pass-3 loop */
+        pv_push(&gen->instance_keys, xstrdup(key.data));
+        pv_push(&gen->instances, inst);
+    }
+    callee->str = xstrdup(key.data);        /* codegen calls the instance by its mangled name */
+    call->sema_ref = inst;
+    check_args_against(m, call, &inst->param_types, gen->name, sc, ctx);
+    sb_free(&key); free(binds);
+    return inst->ret_type;
+}
+
 static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
     Node *callee = call->a;
 
@@ -489,6 +591,7 @@ static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
             call->sema_ref = si;
             return type_struct_named(sym->name);
         }
+        if (sym->kind == SYM_FN && sym->is_generic) return check_generic_fn_call(m, call, sym, sc, ctx);
         if (sym->kind == SYM_FN) {
             check_args_against(m, call, &sym->param_types, sym->name, sc, ctx);
             call->sema_ref = sym;
@@ -985,6 +1088,15 @@ SemaResult sema_analyze(Node *program) {
             case ND_TRAIT_DECL: { Symbol *sym = sym_new(SYM_TRAIT, item->str); scope_define(m.global, sym); break; }
             case ND_FN_DECL: {
                 if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->str); break; }
+                if (item->list2.len > 0) {
+                    /* generic: remember the declaration, instantiate on use */
+                    Symbol *g = sym_new(SYM_FN, item->str);
+                    g->is_generic = true;
+                    g->fn_node = item;
+                    for (size_t i = 0; i < item->list2.len; i++) pv_push(&g->generic_params, xstrdup(((Node *)item->list2.items[i])->str));
+                    scope_define(m.global, g);
+                    break;
+                }
                 Symbol *fn = declare_fn_signature(&m, item, NULL);
                 scope_define(m.global, fn);
                 pv_push(&out.functions, fn);

@@ -27,6 +27,10 @@ static Symbol *sym_new(SymKind kind, const char *name) {
     s->struct_info = NULL;
     pv_init(&s->enum_variants);
     pv_init(&s->method_sigs);
+    s->is_generic = false;
+    pv_init(&s->generic_params);
+    pv_init(&s->instance_keys);
+    pv_init(&s->instances);
     s->module_scope = NULL;
     s->is_c_module = false;
     s->c_header = NULL;

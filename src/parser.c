@@ -379,6 +379,21 @@ static Node *parse_fn_decl(Parser *p, bool is_method, const char *struct_name) {
     n->bval = is_method;
     if (struct_name) n->str2 = xstrdup(struct_name);
 
+    if (check(p, TK_LT)) {
+        /* fn name<T, U>(...): generic function, instantiated per use */
+        int gl = cur(p)->line, gc = cur(p)->col;
+        advance_p(p);
+        while (check(p, TK_IDENT)) {
+            Node *tp = node_new(ND_IDENT, p->file, cur(p)->line, cur(p)->col);
+            tp->str = xstrdup(advance_p(p)->text);
+            pv_push(&n->list2, tp);
+            if (!match(p, TK_COMMA)) break;
+        }
+        expect(p, TK_GT, "'>'");
+        if (is_method) diag_error(p->file, gl, gc, "generic methods are not supported yet");
+        if (n->list2.len == 0) diag_error(p->file, gl, gc, "expected at least one type parameter");
+    }
+
     expect(p, TK_LPAREN, "'('");
     Node *params = parse_param_list(p);
     for (size_t i = 0; i < params->list.len; i++) pv_push(&n->list, params->list.items[i]);

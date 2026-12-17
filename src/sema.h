@@ -51,6 +51,10 @@ typedef struct Symbol {
 
     /* SYM_INTERFACE / SYM_TRAIT */
     PtrVec method_sigs;   /* Symbol* SYM_FN signatures */
+    bool is_generic;      /* fn name<T>(...): never emitted itself, only its instances */
+    PtrVec generic_params;  /* char* type parameter names */
+    PtrVec instance_keys;   /* char* mangled instance names, parallel to instances */
+    PtrVec instances;       /* Symbol* already created instances */
 
     /* SYM_MODULE */
     Scope *module_scope;

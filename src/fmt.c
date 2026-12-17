@@ -163,7 +163,16 @@ static void fmt_block(StrBuf *out, Node *block, int indent) {
 
 static void fmt_fn(StrBuf *out, Node *fn, int indent) {
     ind(out, indent);
-    sb_append(out, "fn "); sb_append(out, fn->str); sb_append_char(out, '(');
+    sb_append(out, "fn "); sb_append(out, fn->str);
+    if (fn->list2.len) {
+        sb_append_char(out, '<');
+        for (size_t i = 0; i < fn->list2.len; i++) {
+            if (i) sb_append(out, ", ");
+            sb_append(out, ((Node *)fn->list2.items[i])->str);
+        }
+        sb_append_char(out, '>');
+    }
+    sb_append_char(out, '(');
     for (size_t i = 0; i < fn->list.len; i++) {
         if (i) sb_append(out, ", ");
         Node *p = fn->list.items[i];

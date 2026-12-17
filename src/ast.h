@@ -54,7 +54,7 @@ typedef enum {
     ND_TYPE            /* type expression, see TypeExprKind                        */
 } NodeKind;
 
-typedef enum { TY_NAMED, TY_POINTER, TY_GENERIC, TY_INFER } TypeExprKind;
+typedef enum { TY_NAMED, TY_POINTER, TY_GENERIC, TY_INFER, TY_RESOLVED /* sema_type already known (generic instantiation) */ } TypeExprKind;
 
 typedef struct Node Node;
 
@@ -81,6 +81,7 @@ struct Node {
     TypeExprKind tek;
 };
 
+Node *node_clone(const Node *n); /* deep copy (sema fields reset) */
 Node *node_new(NodeKind kind, const char *file, int line, int col);
 
 #endif /* X_AST_H */
