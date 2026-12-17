@@ -1,0 +1,83 @@
+# X
+
+A statically typed language with strong type inference that transpiles to C. The
+compiler (`x`) is written in C11 and ships with its own copy of
+[TinyCC](https://repo.or.cz/tinycc.git) (vendored as a git submodule), so building and
+running X programs needs nothing else installed.
+
+## Quick start
+
+```sh
+git clone --recurse-submodules https://github.com/rimsky-yamatov/xlang.git
+cd xlang
+make                # builds ./x and the bundled TinyCC (toolchain/tcc)
+./x new hello
+cd hello && ../x run
+```
+
+If you cloned without `--recurse-submodules`: `git submodule update --init`.
+
+`make` compiles TinyCC out-of-tree from `third_party/tinycc` into `toolchain/tcc`. `x`
+only ever uses that copy (override with `X_TCC=/path/to/tcc`, or move the toolchain with
+`X_TOOLCHAIN_DIR`). There is no download or auto-install step.
+
+## Layout
+
+```
+src/            the compiler (lexer, parser, sema, codegen, driver)
+runtime/        runtime + standard library, compiled into every X program
+tests/          x test programs (assertions via std.test)
+examples/       sample programs
+third_party/    tinycc (submodule)
+toolchain/      build output of the bundled TinyCC (not committed)
+```
+
+## CLI
+
+```
+x new <name>        create a project (alias: x init)
+x std [module]      list the standard library and its signatures
+x build [--release] / x run [-- args] / x check [file] / x emit-c [file] [-o out.c]
+x fmt [file] / x test / x repl / x clean / x get <url> / x list / x remove <name>
+```
+
+`x new` creates `src/main.x`, `x.toml` and an empty `project/expansion/` for third-party
+extensions. The standard library lives in the toolchain, not in each project.
+
+## Language notes
+
+- `let` / `const` / `fn` / `struct` (fields + methods, implicit `self`) / `enum` /
+  `interface` / `trait`, `array<T>`, `map<K,V>`, pointers (`&`, `*`), `null`,
+  `error(...)`, `@import`, `@c("header.h")`, `use ... as`.
+- Statements are newline separated. A line starting with `*`, `-`, `(` or `[` begins a
+  new statement; it never continues the previous expression.
+- `for cond { }`, `for x in array_or_string { }`, with `break` and `continue`.
+- Assignments: variables, fields (also through a pointer: `p.x = 1`), array elements
+  (`a[i] = v`, `a[i] += v`), and `*p = v`.
+- **Interfaces are types.** A struct declares `struct Sq : Shape`; any such struct can be
+  passed, stored in `array<Shape>`, or returned as `Shape`. Calls go through a vtable.
+  Traits (which use `Self`) are compile-time only and cannot be used as types.
+- Struct values are heap references (`X_Foo*` in C). Every struct begins with a hidden
+  type-info pointer used for interface dispatch.
+- `x test` builds and runs every `tests/*.x`; a test passes when it exits with status 0.
+  `std.test` provides `assert`, `eq_int`, `eq_str`.
+
+## Standard library
+
+`io string array map mem os fs path random test` are implemented in `runtime/`.
+`http` (libcurl), `zip` (zlib) and `sqlite3` need those system libraries at build time
+and are linked only for programs that import them.
+
+## Not implemented yet
+
+- Generics, null-safety, concurrency, a C ABI, and self-hosting.
+- `std.sqlite3` row iteration (only `exec`, `query_int`, `query_string`).
+- `std.http`, `std.zip`, `std.sqlite3` were not rebuilt/tested in the last revision of
+  this repository (no dev headers were available in the build environment).
+- Map keys are strings only; array/map elements use 8-byte slots.
+- Windows: `build.bat` is provided but has never been run on a real Windows host.
+
+## Windows
+
+`build.bat` builds `x.exe` (MinGW-w64 gcc) and builds the bundled TinyCC with
+`third_party\tinycc\win32\build-tcc.bat` into `toolchain\tcc`. Untested.
