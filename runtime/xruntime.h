@@ -61,6 +61,8 @@ typedef struct {
 /* aborts the process with a message on allocation failure, same
  * fail-loudly philosophy as the compiler itself. */
 void *xrt_alloc(size_t n);
+/* x! on a null value */
+void xrt_null_panic(const char *file, int line);
 
 /* Interface dispatch. Every struct instance starts with a pointer to its
  * x_typeinfo; an interface-typed value is just that struct pointer. The

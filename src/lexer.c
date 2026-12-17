@@ -246,6 +246,7 @@ TokenList lex(const char *filename, const char *src) {
             case '>': if (peekc(&lx,1)=='=') PUSH2(TK_GE); else PUSH1(TK_GT); continue;
             case '&': if (peekc(&lx,1)=='&') PUSH2(TK_AND_AND); else PUSH1(TK_AMP); continue;
             case '|': if (peekc(&lx,1)=='|') PUSH2(TK_OR_OR); else { diag_error(lx.file,line,col,"unexpected character '|'"); advance(&lx); } continue;
+            case '?': if (peekc(&lx,1)=='?') PUSH2(TK_QQ); else PUSH1(TK_QUESTION); continue;
             case '(': PUSH1(TK_LPAREN); continue;
             case ')': PUSH1(TK_RPAREN); continue;
             case '{': PUSH1(TK_LBRACE); continue;
@@ -306,6 +307,7 @@ const char *token_kind_name(TokenKind k) {
         case TK_PLUS_ASSIGN: return "'+='"; case TK_MINUS_ASSIGN: return "'-='";
         case TK_STAR_ASSIGN: return "'*='"; case TK_SLASH_ASSIGN: return "'/='";
         case TK_AND_AND: return "'&&'"; case TK_OR_OR: return "'||'"; case TK_NOT: return "'!'";
+        case TK_QUESTION: return "'?'"; case TK_QQ: return "'?" "?'";
         case TK_AMP: return "'&'";
         case TK_LPAREN: return "'('"; case TK_RPAREN: return "')'";
         case TK_LBRACE: return "'{'"; case TK_RBRACE: return "'}'";

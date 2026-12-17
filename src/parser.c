@@ -51,6 +51,12 @@ static Node *parse_fn_decl(Parser *p, bool is_method, const char *struct_name);
 
 static Node *parse_type_expr(Parser *p) {
     int line = cur(p)->line, col = cur(p)->col;
+    if (match(p, TK_QUESTION)) {
+        Node *n = node_new(ND_TYPE, p->file, line, col);
+        n->tek = TY_NULLABLE;
+        n->a = parse_type_expr(p);
+        return n;
+    }
     if (match(p, TK_STAR)) {
         Node *n = node_new(ND_TYPE, p->file, line, col);
         n->tek = TY_POINTER;
@@ -153,6 +159,16 @@ static Node *parse_postfix(Parser *p) {
     for (;;) {
         int line = cur(p)->line, col = cur(p)->col;
         if (nl_before(p) && (check(p, TK_LPAREN) || check(p, TK_LBRACKET))) break;
+        if (check(p, TK_NOT) && !nl_before(p)) {
+            /* x! : unwrap a nullable value, aborting at run time if it is null */
+            int ul = cur(p)->line, uc = cur(p)->col;
+            advance_p(p);
+            Node *u = node_new(ND_UNARY, p->file, ul, uc);
+            u->str = xstrdup("unwrap");
+            u->a = e;
+            e = u;
+            continue;
+        }
         if (match(p, TK_LPAREN)) {
             Node *n = node_new(ND_CALL, p->file, line, col);
             n->a = e;
@@ -245,7 +261,20 @@ static Node *parse_or(Parser *p) {
     static const char *ops[] = { "||" };
     return parse_binop_level(p, parse_and, ks, ops, 1);
 }
-static Node *parse_expr(Parser *p) { return parse_or(p); }
+static Node *parse_coalesce(Parser *p) {
+    Node *left = parse_or(p);
+    while (check(p, TK_QQ)) {
+        int line = cur(p)->line, col = cur(p)->col;
+        advance_p(p);
+        Node *n = node_new(ND_BINARY, p->file, line, col);
+        n->str = xstrdup("??");
+        n->a = left;
+        n->b = parse_or(p);
+        left = n;
+    }
+    return left;
+}
+static Node *parse_expr(Parser *p) { return parse_coalesce(p); }
 
 /* ---------------- statements ---------------- */
 
@@ -399,7 +428,7 @@ static Node *parse_fn_decl(Parser *p, bool is_method, const char *struct_name) {
     for (size_t i = 0; i < params->list.len; i++) pv_push(&n->list, params->list.items[i]);
     expect(p, TK_RPAREN, "')'");
 
-    if (check(p, TK_IDENT) || check(p, TK_STAR)) {
+    if (check(p, TK_IDENT) || check(p, TK_STAR) || check(p, TK_QUESTION)) {
         n->type_ann = parse_type_expr(p);
     }
     if (check(p, TK_LBRACE)) n->a = parse_block(p);

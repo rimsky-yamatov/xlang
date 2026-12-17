@@ -17,6 +17,10 @@ void *const *x_vt_lookup(const void *obj, int iface_id) {
     exit(1);
     return NULL;
 }
+void xrt_null_panic(const char *file, int line) {
+    fprintf(stderr, "x runtime: unwrapped a null value (x!) at %s:%d\n", file, line);
+    exit(1);
+}
 void *xrt_realloc(void *p, size_t n) {
     void *r = realloc(p, n ? n : 1);
     if (!r) { fprintf(stderr, "x runtime: out of memory (requested %zu bytes)\n", n); exit(1); }

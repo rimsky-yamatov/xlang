@@ -252,6 +252,8 @@ static int cmd_clean(void) {
     return 0;
 }
 
+static const char *g_argv0 = "x";
+
 static int cmd_test(void) {
     if (!is_dir("tests")) { fprintf(stderr, "x: no tests/ directory found\n"); return 1; }
     int total = 0, passed = 0;
@@ -308,6 +310,54 @@ static int cmd_test(void) {
         else printf("FAIL (exited %d)\n", rc);
     }
     pclose(p);
+
+    /* every .x under tests/errors must FAIL to compile with a message containing the text
+     * given on the first line:  // error: some substring */
+    if (is_dir("tests/errors")) {
+        StrBuf lc; sb_init(&lc);
+#if defined(_WIN32)
+        sb_append(&lc, "dir /b tests\\errors\\*.x 2>NUL");
+#else
+        sb_append(&lc, "ls tests/errors/*.x 2>/dev/null");
+#endif
+        FILE *ep = popen(lc.data, "r");
+        sb_free(&lc);
+        char eline[512];
+        while (ep && fgets(eline, sizeof(eline), ep)) {
+            size_t n = strlen(eline);
+            while (n > 0 && (eline[n-1] == '\n' || eline[n-1] == '\r')) eline[--n] = '\0';
+            if (n == 0) continue;
+            char path[700];
+#if defined(_WIN32)
+            snprintf(path, sizeof(path), "tests\\errors\\%s", eline);
+#else
+            snprintf(path, sizeof(path), "%s", eline);
+#endif
+            total++;
+            printf("test %s ... ", path);
+            fflush(stdout);
+            char *src = read_file_or_die(path);
+            char want[256] = "";
+            if (src && strncmp(src, "// error: ", 10) == 0) {
+                size_t k = 0;
+                for (const char *c = src + 10; *c && *c != '\n' && *c != '\r' && k < sizeof(want) - 1; c++) want[k++] = *c;
+                want[k] = '\0';
+            }
+            free(src);
+            if (!want[0]) { printf("FAIL (missing '// error: ...' first line)\n"); continue; }
+            StrBuf cc; sb_init(&cc);
+            sb_appendf(&cc, "\"%s\" check \"%s\" 2>&1", g_argv0, path);
+            FILE *cp = popen(cc.data, "r");
+            sb_free(&cc);
+            char out[8192]; size_t olen = 0;
+            while (cp && olen < sizeof(out) - 1) { size_t r = fread(out + olen, 1, sizeof(out) - 1 - olen, cp); if (r == 0) break; olen += r; }
+            out[olen] = '\0';
+            int crc = cp ? pclose(cp) : -1;
+            if (crc != 0 && strstr(out, want)) { printf("ok\n"); passed++; }
+            else printf("FAIL (expected a compile error containing \"%s\")\n", want);
+        }
+        if (ep) pclose(ep);
+    }
     printf("%d/%d tests passed\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -495,6 +545,7 @@ static int cmd_repl(void) {
 }
 
 int main(int argc, char **argv) {
+    g_argv0 = argv[0];
     if (argc < 2) { print_help(); return 1; }
     const char *cmd = argv[1];
 

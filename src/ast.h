@@ -54,7 +54,7 @@ typedef enum {
     ND_TYPE            /* type expression, see TypeExprKind                        */
 } NodeKind;
 
-typedef enum { TY_NAMED, TY_POINTER, TY_GENERIC, TY_INFER, TY_RESOLVED /* sema_type already known (generic instantiation) */ } TypeExprKind;
+typedef enum { TY_NAMED, TY_POINTER, TY_GENERIC, TY_INFER, TY_RESOLVED /* sema_type already known (generic instantiation) */, TY_NULLABLE /* ?T: a=inner */ } TypeExprKind;
 
 typedef struct Node Node;
 

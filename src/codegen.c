@@ -62,6 +62,7 @@ static char *c_type(Type *t) {
         case T_MAP: return xstrdup("x_map*");
         case T_STRUCT: { char *nm = mangle_struct(t->name); StrBuf sb; sb_init(&sb); sb_append(&sb, nm); sb_append_char(&sb, '*'); free(nm); return sb_take(&sb); }
         case T_INTERFACE: return xstrdup("void*");
+        case T_NULLABLE: return c_type(t->elem);
         case T_ENUM: return mangle_enum(t->name);
         case T_NULL: return xstrdup("void*");
         case T_SELF: return xstrdup("void*");
@@ -81,7 +82,7 @@ static char *default_value_expr(Type *t) {
         case T_BOOL: return xstrdup("false");
         case T_STRING: return xstrdup("(x_string){0}");
         case T_ERROR_T: return xstrdup("(x_error){0}");
-        case T_POINTER: case T_ARRAY: case T_MAP: case T_STRUCT: case T_INTERFACE: case T_NULL: case T_SELF:
+        case T_POINTER: case T_ARRAY: case T_MAP: case T_STRUCT: case T_INTERFACE: case T_NULLABLE: case T_NULL: case T_SELF:
             return xstrdup("NULL");
         case T_FLOAT: case T_FLOAT32: case T_FLOAT64:
             return xstrdup("0.0");
@@ -402,7 +403,12 @@ static char *gen_expr(Node *e) {
             Type *lt = type_resolve(e->a->sema_type);
             char *l = gen_expr(e->a);
             char *r = gen_expr(e->b);
-            if (strcmp(e->str, "+") == 0 && lt->tag == T_STRING) {
+            if (strcmp(e->str, "??") == 0) {
+                char *ct = c_type(lt);
+                char *tmp = fresh_tmp("c");
+                sb_appendf(&sb, "({ %s %s = %s; %s ? %s : %s; })", ct, tmp, l, tmp, tmp, r);
+                free(ct); free(tmp);
+            } else if (strcmp(e->str, "+") == 0 && lt->tag == T_STRING) {
                 sb_appendf(&sb, "xstd_string_concat(%s, %s)", l, r);
             } else if ((strcmp(e->str, "==") == 0 || strcmp(e->str, "!=") == 0) && lt->tag == T_STRING) {
                 sb_appendf(&sb, "(%sxstd_string_eq(%s, %s))", strcmp(e->str, "!=") == 0 ? "!" : "", l, r);
@@ -414,6 +420,13 @@ static char *gen_expr(Node *e) {
         }
         case ND_UNARY: {
             char *a = gen_expr(e->a);
+            if (strcmp(e->str, "unwrap") == 0) {
+                Type *ut = e->sema_type ? (Type *)e->sema_type : type_prim(T_UNKNOWN);
+                char *ct = c_type(ut);
+                char *tmp = fresh_tmp("u");
+                sb_appendf(&sb, "({ %s %s = %s; if (!%s) xrt_null_panic(\"%s\", %d); %s; })", ct, tmp, a, tmp, e->file ? e->file : "?", e->line, tmp);
+                free(ct); free(tmp);
+            } else
             if (strcmp(e->str, "&") == 0) sb_appendf(&sb, "(&%s)", a);
             else if (strcmp(e->str, "*") == 0) sb_appendf(&sb, "(*%s)", a);
             else sb_appendf(&sb, "(%s%s)", e->str, a);

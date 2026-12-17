@@ -93,6 +93,8 @@ typedef struct {
 
 static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name);
 static Type *instantiate_struct(Mod *m, Symbol *tmpl, Type **targs, size_t n, Node *at);
+static const char *null_hint(Type *t);
+static void check_block_narrowed(Mod *m, Node *block, Scope *parent, CheckCtx *ctx, Symbol *narrow);
 static void tp_subst(Node *n, PtrVec *names, Type **binds);
 static void mangle_type_into(StrBuf *sb, Type *t);
 static bool is_generic_decl(Node *d) { return d->a && d->a->kind == ND_BLOCK && d->a->list.len > 0; }
@@ -110,6 +112,16 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
     switch (te->tek) {
         case TY_RESOLVED:
             return (Type *)te->sema_type;
+        case TY_NULLABLE: {
+            Type *inner = type_resolve(type_expr_to_type(m, te->a, self_name));
+            if (inner->tag == T_NULLABLE) { diag_error(te->file, te->line, te->col, "'??T' is not a valid type; ?T is already nullable"); return inner; }
+            if (inner->tag == T_UNKNOWN) return inner;
+            if (!(inner->tag == T_STRUCT || inner->tag == T_INTERFACE || inner->tag == T_POINTER || inner->tag == T_ARRAY || inner->tag == T_MAP)) {
+                diag_error(te->file, te->line, te->col, "?%s is not supported: a nullable type must wrap a struct, interface, pointer, array or map", type_display(inner));
+                return inner;
+            }
+            return type_nullable(inner);
+        }
         case TY_POINTER:
             return type_pointer(type_expr_to_type(m, te->a, self_name));
         case TY_GENERIC: {
@@ -536,6 +548,7 @@ static void tp_bind(Node *te, Type *at, PtrVec *names, Type **binds) {
         return;
     }
     if (te->tek == TY_POINTER) { if (at->tag == T_POINTER) tp_bind(te->a, at->elem, names, binds); return; }
+    if (te->tek == TY_NULLABLE) { tp_bind(te->a, at->tag == T_NULLABLE ? at->elem : at, names, binds); return; }
     if (te->tek == TY_GENERIC) {
         if (strcmp(te->str, "array") == 0 && at->tag == T_ARRAY && te->list.len == 1)
             tp_bind(te->list.items[0], at->elem, names, binds);
@@ -755,7 +768,7 @@ static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
         }
         StructInfo *si = struct_info_for_type(m, base_t);
         if (!si) {
-            diag_error(callee->file, callee->line, callee->col, "cannot call method '%s' on non-struct type %s", callee->str, type_display(base_t));
+            diag_error(callee->file, callee->line, callee->col, "cannot call method '%s' on non-struct type %s%s", callee->str, type_display(base_t), null_hint(base_t));
             for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
             return type_prim(T_UNKNOWN);
         }
@@ -777,17 +790,76 @@ static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
     return type_prim(T_UNKNOWN);
 }
 
-static Type *check_binary(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
-    Type *lt = check_expr(m, e->a, sc, ctx);
-    Type *rt = check_expr(m, e->b, sc, ctx);
-    const char *op = e->str;
+/* ---------- null safety helpers ---------- */
 
+static const char *null_hint(Type *t) {
+    return type_resolve(t)->tag == T_NULLABLE ? " (it may be null: test `!= null` first, use `x!`, or `x ?? fallback`)" : "";
+}
+
+/* cond is `x != null` / `x == null` (either order) for a nullable variable x. */
+static Symbol *null_test(Scope *sc, Node *cond, bool *is_neq) {
+    if (!cond || cond->kind != ND_BINARY || !cond->str) return NULL;
+    bool neq = strcmp(cond->str, "!=") == 0, eq = strcmp(cond->str, "==") == 0;
+    if (!neq && !eq) return NULL;
+    Node *id = NULL;
+    if (cond->a->kind == ND_IDENT && cond->b->kind == ND_NULL_LIT) id = cond->a;
+    else if (cond->b->kind == ND_IDENT && cond->a->kind == ND_NULL_LIT) id = cond->b;
+    if (!id) return NULL;
+    Symbol *v = scope_lookup(sc, id->str);
+    if (!v || v->kind != SYM_VAR || !v->type) return NULL;
+    if (type_resolve(v->type)->tag != T_NULLABLE) return NULL;
+    *is_neq = neq;
+    return v;
+}
+
+/* A same-named variable whose type is the non-null inner type, for use in a
+ * scope where the variable is known not to be null. */
+static Symbol *narrowed_copy(Symbol *v) {
+    Symbol *s = xmalloc(sizeof(Symbol));
+    *s = *v;
+    s->type = type_resolve(v->type)->elem;
+    return s;
+}
+
+static bool block_terminates(Node *block) {
+    if (!block || block->list.len == 0) return false;
+    Node *last = block->list.items[block->list.len - 1];
+    return last->kind == ND_RETURN || last->kind == ND_BREAK || last->kind == ND_CONTINUE;
+}
+
+static Type *check_binary(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
+    const char *op = e->str;
+    Type *lt = check_expr(m, e->a, sc, ctx);
+    Scope *rsc = sc;
+    if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+        /* `x != null && x.f` / `x == null || x.f`: x is non-null in the right operand */
+        bool neq = false;
+        Symbol *nv = null_test(sc, e->a, &neq);
+        if (nv && ((strcmp(op, "&&") == 0) == neq)) { rsc = scope_new(sc); scope_define(rsc, narrowed_copy(nv)); }
+    }
+    Type *rt = check_expr(m, e->b, rsc, ctx);
+
+    if (strcmp(op, "??") == 0) {
+        Type *lr = type_resolve(lt);
+        if (lr->tag != T_NULLABLE) {
+            diag_error(e->file, e->line, e->col, "'?" "?' needs a nullable (?T) left operand, found %s", type_display(lr));
+            return lt;
+        }
+        if (type_unify(lr->elem, rt)) return lr->elem;
+        if (type_unify(lr, rt)) return lr;
+        diag_error(e->file, e->line, e->col, "'?" "?' fallback must be %s, found %s", type_display(lr->elem), type_display(rt));
+        return lr->elem;
+    }
     if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
         if (!type_unify(lt, type_prim(T_BOOL))) diag_error(e->a->file, e->a->line, e->a->col, "'%s' requires a bool operand, found %s", op, type_display(lt));
         if (!type_unify(rt, type_prim(T_BOOL))) diag_error(e->b->file, e->b->line, e->b->col, "'%s' requires a bool operand, found %s", op, type_display(rt));
         return type_prim(T_BOOL);
     }
     if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+        Type *lr = type_resolve(lt), *rr = type_resolve(rt);
+        bool lnull = lr->tag == T_NULL, rnull = rr->tag == T_NULL;
+        if ((lnull && type_is_pointerish(rr)) || (rnull && type_is_pointerish(lr))) return type_prim(T_BOOL);
+        if (type_unify(lt, rt) || type_unify(rt, lt)) return type_prim(T_BOOL);
         if (!type_unify(lt, rt)) diag_error(e->file, e->line, e->col, "cannot compare %s with %s", type_display(lt), type_display(rt));
         return type_prim(T_BOOL);
     }
@@ -828,13 +900,21 @@ static Type *check_unary(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
         if (!type_is_numeric(r)) diag_error(e->file, e->line, e->col, "unary '-' requires a numeric operand, found %s", type_display(r));
         return t;
     }
+    if (strcmp(op, "unwrap") == 0) {
+        Type *r = type_resolve(t);
+        if (r->tag != T_NULLABLE) {
+            diag_error(e->file, e->line, e->col, "'!' can only unwrap a nullable (?T) value, found %s", type_display(r));
+            return t;
+        }
+        return r->elem;
+    }
     if (strcmp(op, "!") == 0) {
         if (!type_unify(t, type_prim(T_BOOL))) diag_error(e->file, e->line, e->col, "unary '!' requires a bool operand, found %s", type_display(t));
         return type_prim(T_BOOL);
     }
     if (strcmp(op, "*") == 0) {
         Type *r = type_resolve(t);
-        if (r->tag != T_POINTER) { diag_error(e->file, e->line, e->col, "cannot dereference non-pointer type %s", type_display(r)); return type_prim(T_UNKNOWN); }
+        if (r->tag != T_POINTER) { diag_error(e->file, e->line, e->col, "cannot dereference non-pointer type %s%s", type_display(r), null_hint(r)); return type_prim(T_UNKNOWN); }
         return r->elem;
     }
     return type_prim(T_UNKNOWN);
@@ -910,7 +990,7 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
             if (!type_is_integer(idx_t)) diag_error(e->b->file, e->b->line, e->b->col, "array index must be an integer, found %s", type_display(idx_t));
             if (base_t->tag == T_ARRAY) { result = base_t->elem; break; }
             if (base_t->tag == T_STRING) { result = type_prim(T_CHAR); break; }
-            diag_error(e->file, e->line, e->col, "cannot index into type %s", type_display(base_t));
+            diag_error(e->file, e->line, e->col, "cannot index into type %s%s", type_display(base_t), null_hint(base_t));
             result = type_prim(T_UNKNOWN);
             break;
         }
@@ -918,7 +998,7 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
         case ND_FIELD_ACCESS: {
             Type *base_t = type_resolve(check_expr(m, e->a, sc, ctx));
             StructInfo *si = struct_info_for_type(m, base_t);
-            if (!si) { diag_error(e->file, e->line, e->col, "cannot access field '%s' on non-struct type %s", e->str, type_display(base_t)); result = type_prim(T_UNKNOWN); break; }
+            if (!si) { diag_error(e->file, e->line, e->col, "cannot access field '%s' on non-struct type %s%s", e->str, type_display(base_t), null_hint(base_t)); result = type_prim(T_UNKNOWN); break; }
             Type *ft = NULL;
             if (struct_has_field(si, e->str, &ft)) { result = ft; break; }
             diag_error(e->file, e->line, e->col, "struct '%s' has no field '%s'", si->name, e->str);
@@ -1016,10 +1096,12 @@ static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx) {
         case ND_IF: {
             Type *ct = check_expr(m, s->a, sc, ctx);
             if (!type_unify(ct, type_prim(T_BOOL))) diag_error(s->a->file, s->a->line, s->a->col, "if-condition must be bool, found %s", type_display(ct));
-            check_block(m, s->b, sc, ctx);
+            bool neq = false;
+            Symbol *nv = null_test(sc, s->a, &neq);
+            check_block_narrowed(m, s->b, sc, ctx, (nv && neq) ? nv : NULL);
             if (s->c) {
                 if (s->c->kind == ND_IF) check_stmt(m, s->c, sc, ctx);
-                else check_block(m, s->c, sc, ctx);
+                else check_block_narrowed(m, s->c, sc, ctx, (nv && !neq) ? nv : NULL);
             }
             break;
         }
@@ -1075,9 +1157,25 @@ static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx) {
     }
 }
 
-static void check_block(Mod *m, Node *block, Scope *parent, CheckCtx *ctx) {
+static void check_block_narrowed(Mod *m, Node *block, Scope *parent, CheckCtx *ctx, Symbol *narrow) {
     Scope *inner = scope_new(parent);
-    for (size_t i = 0; i < block->list.len; i++) check_stmt(m, block->list.items[i], inner, ctx);
+    if (narrow) scope_define(inner, narrowed_copy(narrow));
+    for (size_t i = 0; i < block->list.len; i++) {
+        Node *st = block->list.items[i];
+        check_stmt(m, st, inner, ctx);
+        /* guard: `if x == null { return }` makes x non-null for the rest of this block */
+        if (st->kind == ND_IF && !st->c && block_terminates(st->b)) {
+            bool neq = false;
+            Symbol *v = null_test(inner, st->a, &neq);
+            if (v && !neq) {
+                if (scope_lookup_local(inner, v->name) == v) v->type = type_resolve(v->type)->elem;
+                else scope_define(inner, narrowed_copy(v));
+            }
+        }
+    }
+}
+static void check_block(Mod *m, Node *block, Scope *parent, CheckCtx *ctx) {
+    check_block_narrowed(m, block, parent, ctx, NULL);
 }
 
 /* ==================== top level ==================== */
@@ -1098,7 +1196,7 @@ static void check_fn_body(Mod *m, Symbol *fn) {
         Symbol *owner = scope_lookup(m->global, fn->owner_struct);
         if (owner && owner->kind == SYM_STRUCT) ctx.current_struct = owner->struct_info;
     }
-    for (size_t i = 0; i < fn->fn_node->a->list.len; i++) check_stmt(m, fn->fn_node->a->list.items[i], fn_scope, &ctx);
+    check_block_narrowed(m, fn->fn_node->a, fn_scope, &ctx, NULL); /* also applies `if x == null { return }` guards */
 }
 
 static void handle_top_level_import(Mod *m, Node *let_node) {

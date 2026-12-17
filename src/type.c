@@ -57,6 +57,11 @@ Type *type_struct_named(const char *name) {
     return t;
 }
 bool (*type_conforms_hook)(const char *, const char *) = NULL;
+Type *type_nullable(Type *elem) {
+    Type *t = type_alloc(T_NULLABLE);
+    t->elem = elem;
+    return t;
+}
 Type *type_interface_named(const char *name) {
     Type *t = type_alloc(T_INTERFACE);
     t->name = xstrdup(name);
@@ -113,8 +118,15 @@ bool type_unify(Type *a, Type *b) {
     if (a->tag == T_UNKNOWN || b->tag == T_UNKNOWN) return true;
     if (a->tag == T_VAR) { a->var_bound = b; return true; }
     if (b->tag == T_VAR) { b->var_bound = a; return true; }
-    if (a->tag == T_NULL) return b->tag == T_POINTER || b->tag == T_STRUCT || b->tag == T_INTERFACE;
-    if (b->tag == T_NULL) return a->tag == T_POINTER || a->tag == T_STRUCT || a->tag == T_INTERFACE;
+    /* null safety: unify(expected, actual). ?T accepts T, ?T and null; a plain T
+     * never accepts a nullable value or null. */
+    if (a->tag == T_NULLABLE) {
+        if (b->tag == T_NULL) return true;
+        if (b->tag == T_NULLABLE) return type_unify(a->elem, b->elem);
+        return type_unify(a->elem, b);
+    }
+    if (b->tag == T_NULLABLE) return false;
+    if (a->tag == T_NULL || b->tag == T_NULL) return false;
     /* a struct value converts to an interface it declares conformance to */
     if (a->tag == T_INTERFACE && b->tag == T_STRUCT)
         return type_conforms_hook && type_conforms_hook(b->name, a->name);
@@ -137,6 +149,7 @@ bool type_equal(Type *a, Type *b) {
     if (a->tag != b->tag) return false;
     switch (a->tag) {
         case T_POINTER: return type_equal(a->elem, b->elem);
+        case T_NULLABLE: return type_equal(a->elem, b->elem);
         case T_ARRAY: return type_equal(a->elem, b->elem);
         case T_MAP: return type_equal(a->key, b->key) && type_equal(a->elem, b->elem);
         case T_STRUCT: case T_INTERFACE: return strcmp(a->name, b->name) == 0;
@@ -166,7 +179,7 @@ bool type_is_float(Type *t) {
 }
 bool type_is_pointerish(Type *t) {
     t = type_resolve(t);
-    return t->tag == T_POINTER || t->tag == T_STRUCT || t->tag == T_INTERFACE || t->tag == T_ARRAY || t->tag == T_MAP;
+    return t->tag == T_POINTER || t->tag == T_STRUCT || t->tag == T_INTERFACE || t->tag == T_NULLABLE || t->tag == T_ARRAY || t->tag == T_MAP;
 }
 
 static const char *PRIM_NAMES[] = {
@@ -209,6 +222,11 @@ const char *type_display(Type *t) {
             snprintf(k, sizeof(k), "%s", type_display(t->key));
             snprintf(v, sizeof(v), "%s", type_display(t->elem));
             snprintf(buf, 512, "map<%s,%s>", k, v);
+            return buf;
+        }
+        case T_NULLABLE: {
+            char inner[400]; snprintf(inner, sizeof(inner), "%s", type_display(t->elem));
+            snprintf(buf, 512, "?%s", inner);
             return buf;
         }
         case T_STRUCT: case T_INTERFACE: snprintf(buf, 512, "%s", t->name); return buf;

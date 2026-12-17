@@ -25,6 +25,7 @@ typedef enum {
     TK_LPAREN, TK_RPAREN, TK_LBRACE, TK_RBRACE, TK_LBRACKET, TK_RBRACKET,
     TK_COMMA, TK_COLON, TK_COLONCOLON, TK_DOT,
     TK_AT, TK_SEMI,
+    TK_QUESTION, TK_QQ, /* ?  and ??  (nullable types, null coalescing) */
 
     TK_ERROR /* lexer-level error token; message is in Token.text */
 } TokenKind;

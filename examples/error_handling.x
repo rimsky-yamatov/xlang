@@ -13,6 +13,6 @@ fn read_file(path: string) {
 }
 
 fn main() {
-  let user: User = null
+  let user: ?User = null
   read_file("test.txt")
 }
