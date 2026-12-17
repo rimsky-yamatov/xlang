@@ -205,6 +205,14 @@ static void fmt_item(StrBuf *out, Node *item) {
             break;
         case ND_STRUCT_DECL:
             sb_append(out, "struct "); sb_append(out, item->str);
+            if (item->a && item->a->list.len) {
+                sb_append_char(out, '<');
+                for (size_t q = 0; q < item->a->list.len; q++) {
+                    if (q) sb_append(out, ", ");
+                    sb_append(out, ((Node *)item->a->list.items[q])->str);
+                }
+                sb_append_char(out, '>');
+            }
             if (item->list2.len) {
                 sb_append(out, " : ");
                 for (size_t i = 0; i < item->list2.len; i++) { if (i) sb_append(out, ", "); sb_append(out, ((Node *)item->list2.items[i])->str); }

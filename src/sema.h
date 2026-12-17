@@ -22,6 +22,9 @@ typedef struct StructInfo {
     PtrVec methods;       /* Symbol* (SYM_FN, is_method=true) */
     PtrVec conformances;  /* char* interface/trait names */
     Node *decl_node;
+    struct Symbol *generic_of;   /* template this struct was instantiated from (or NULL) */
+    struct Type **targs;         /* the type arguments of that instantiation */
+    size_t ntargs;
 } StructInfo;
 
 typedef struct Scope Scope;

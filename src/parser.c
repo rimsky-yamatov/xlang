@@ -413,6 +413,20 @@ static Node *parse_struct_decl(Parser *p) {
     Node *n = node_new(ND_STRUCT_DECL, p->file, line, col);
     n->str = xstrdup(name->text ? name->text : "?");
 
+    if (check(p, TK_LT)) {
+        /* struct Name<T, U> { ... }: type parameters live in a holder node (n->a) */
+        advance_p(p);
+        Node *holder = node_new(ND_BLOCK, p->file, line, col);
+        while (check(p, TK_IDENT)) {
+            Node *tp = node_new(ND_IDENT, p->file, cur(p)->line, cur(p)->col);
+            tp->str = xstrdup(advance_p(p)->text);
+            pv_push(&holder->list, tp);
+            if (!match(p, TK_COMMA)) break;
+        }
+        expect(p, TK_GT, "'>'");
+        n->a = holder;
+    }
+
     if (match(p, TK_COLON)) {
         for (;;) {
             Token *iface = expect(p, TK_IDENT, "an interface/trait name");

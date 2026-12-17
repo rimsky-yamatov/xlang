@@ -86,11 +86,16 @@ typedef struct {
     Type *fn_ret_type;
     StructInfo *current_struct; /* non-NULL while checking a method body */
     int loop_depth;             /* >0 while checking inside a for loop (break/continue) */
+    Type *call_expect;          /* expected type handed from check_expr to check_call */
     Type *expect_type;          /* type the expression being checked is expected to have
                                    (let annotation, parameter, return); consumed by check_expr */
 } CheckCtx;
 
 static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name);
+static Type *instantiate_struct(Mod *m, Symbol *tmpl, Type **targs, size_t n, Node *at);
+static void tp_subst(Node *n, PtrVec *names, Type **binds);
+static void mangle_type_into(StrBuf *sb, Type *t);
+static bool is_generic_decl(Node *d) { return d->a && d->a->kind == ND_BLOCK && d->a->list.len > 0; }
 static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx);
 static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx);
 static void check_block(Mod *m, Node *block, Scope *parent, CheckCtx *ctx);
@@ -122,6 +127,17 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
                 }
                 return type_map(type_expr_to_type(m, te->list.items[0], self_name), type_expr_to_type(m, te->list.items[1], self_name));
             }
+            Symbol *gs = scope_lookup(m->global, te->str);
+            if (gs && gs->kind == SYM_STRUCT && gs->is_generic) {
+                if (te->list.len != gs->generic_params.len) {
+                    diag_error(te->file, te->line, te->col, "struct '%s' takes %zu type argument%s but got %zu",
+                               te->str, gs->generic_params.len, gs->generic_params.len == 1 ? "" : "s", te->list.len);
+                    return type_prim(T_UNKNOWN);
+                }
+                Type **targs = xmalloc(sizeof(Type *) * te->list.len);
+                for (size_t i = 0; i < te->list.len; i++) targs[i] = type_expr_to_type(m, te->list.items[i], self_name);
+                return instantiate_struct(m, gs, targs, te->list.len, te);
+            }
             diag_error(te->file, te->line, te->col, "unknown generic type '%s'", te->str);
             return type_prim(T_UNKNOWN);
         }
@@ -131,6 +147,10 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
             Symbol *sym = scope_lookup(m->global, te->str);
             if (sym && sym->kind == SYM_STRUCT) return type_struct_named(te->str);
             if (sym && sym->kind == SYM_ENUM) return type_enum_named(te->str);
+            if (sym && sym->kind == SYM_STRUCT && sym->is_generic) {
+                diag_error(te->file, te->line, te->col, "generic struct '%s' needs type arguments, e.g. %s<int>", te->str, te->str);
+                return type_prim(T_UNKNOWN);
+            }
             if (sym && sym->kind == SYM_INTERFACE) return type_interface_named(te->str);
             if (sym && sym->kind == SYM_TRAIT) {
                 diag_error(te->file, te->line, te->col, "trait '%s' cannot be used as a type (it refers to Self); use an interface", te->str);
@@ -230,6 +250,7 @@ static void declare_struct_shell(Mod *m, Node *sd) {
     pv_init(&si->methods);
     pv_init(&si->conformances);
     si->decl_node = sd;
+    si->generic_of = NULL; si->targs = NULL; si->ntargs = 0;
     sym->struct_info = si;
     scope_define(m->global, sym);
     pv_push(&m->out->structs, si);
@@ -293,6 +314,43 @@ static void check_conformance(Mod *m, Node *sd) {
             }
         }
     }
+}
+
+
+static bool g_pass2_done = false;
+static PtrVec g_pending_conformance; /* Node* instances created before interface signatures exist */
+
+/* Struct templates: `struct Stack<T> { ... }` is instantiated once per
+ * distinct list of type arguments (Stack<int> becomes the struct Stack__int). */
+static Type *instantiate_struct(Mod *m, Symbol *tmpl, Type **targs, size_t n, Node *at) {
+    (void)at;
+    StrBuf key; sb_init(&key);
+    sb_append(&key, tmpl->name);
+    for (size_t i = 0; i < n; i++) { sb_append(&key, "__"); mangle_type_into(&key, targs[i]); }
+    Symbol *existing = scope_lookup_local(m->global, key.data);
+    if (existing) { Type *t = type_struct_named(key.data); sb_free(&key); return t; }
+
+    Node *clone = node_clone(tmpl->fn_node);
+    clone->str = xstrdup(key.data);
+    clone->a = NULL;                       /* the instance has no type parameters */
+    for (size_t i = 0; i < clone->list.len; i++) {
+        Node *member = clone->list.items[i];
+        if (member->kind == ND_FN_DECL) member->str2 = xstrdup(key.data); /* methods belong to the instance */
+    }
+    tp_subst(clone, &tmpl->generic_params, targs);
+    declare_struct_shell(m, clone);
+    Symbol *isym = scope_lookup_local(m->global, key.data);
+    if (isym && isym->struct_info) {
+        isym->struct_info->generic_of = tmpl;
+        isym->struct_info->targs = targs;
+        isym->struct_info->ntargs = n;
+    }
+    fill_struct_body(m, clone);
+    if (g_pass2_done) check_conformance(m, clone);
+    else pv_push(&g_pending_conformance, clone);
+    Type *t = type_struct_named(key.data);
+    sb_free(&key);
+    return t;
 }
 
 /* ==================== expression checking ==================== */
@@ -562,6 +620,8 @@ static Type *check_generic_fn_call(Mod *m, Node *call, Symbol *gen, Scope *sc, C
 }
 
 static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
+    Type *call_expected = ctx->call_expect;   /* only meaningful for this call node */
+    ctx->call_expect = NULL;
     Node *callee = call->a;
 
     if (callee->kind == ND_IDENT) {
@@ -572,6 +632,46 @@ static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
         }
         Symbol *sym = scope_lookup(sc, callee->str);
         if (!sym) { diag_error(callee->file, callee->line, callee->col, "undefined function or type '%s'", callee->str); for (size_t i=0;i<call->list.len;i++) check_expr(m, call->list.items[i], sc, ctx); return type_prim(T_UNKNOWN); }
+        if (sym->kind == SYM_STRUCT && sym->is_generic) {
+            /* Stack(...) of a generic struct: take the type arguments from the
+             * expected type if it is an instance of this template, else infer
+             * them from the field values. */
+            size_t np = sym->generic_params.len;
+            Type **targs = xmalloc(sizeof(Type *) * (np ? np : 1));
+            for (size_t i = 0; i < np; i++) targs[i] = NULL;
+            Type *ex = call_expected ? type_resolve(call_expected) : NULL;
+            bool from_expected = false;
+            if (ex && ex->tag == T_STRUCT) {
+                Symbol *es = scope_lookup(m->global, ex->name);
+                if (es && es->struct_info && es->struct_info->generic_of == sym) {
+                    for (size_t i = 0; i < np; i++) targs[i] = es->struct_info->targs[i];
+                    from_expected = true;
+                }
+            }
+            if (!from_expected) {
+                size_t fi = 0;
+                for (size_t k = 0; k < sym->fn_node->list.len && fi < call->list.len; k++) {
+                    Node *member = sym->fn_node->list.items[k];
+                    if (member->kind != ND_FIELD_DECL) continue;
+                    Type *at = check_expr(m, call->list.items[fi], sc, ctx);
+                    tp_bind(member->type_ann, at, &sym->generic_params, targs);
+                    fi++;
+                }
+                for (size_t i = 0; i < np; i++) {
+                    if (!targs[i]) {
+                        diag_error(call->file, call->line, call->col,
+                                   "cannot infer type parameter '%s' of struct '%s'; annotate the variable, e.g. let s: %s<int> = ...",
+                                   (char *)sym->generic_params.items[i], sym->name, sym->name);
+                        free(targs);
+                        return type_prim(T_UNKNOWN);
+                    }
+                    targs[i] = type_force_default(targs[i]);
+                }
+            }
+            Type *inst_t = instantiate_struct(m, sym, targs, np, call);
+            callee->str = xstrdup(inst_t->name);   /* from here on it is an ordinary struct */
+            return check_call(m, call, sc, ctx);
+        }
         if (sym->kind == SYM_STRUCT) {
             StructInfo *si = sym->struct_info;
             if (call->list.len != si->field_names.len) {
@@ -802,7 +902,7 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
 
         case ND_BINARY: result = check_binary(m, e, sc, ctx); break;
         case ND_UNARY: result = check_unary(m, e, sc, ctx); break;
-        case ND_CALL: result = check_call(m, e, sc, ctx); break;
+        case ND_CALL: ctx->call_expect = expected; result = check_call(m, e, sc, ctx); break;
 
         case ND_INDEX: {
             Type *base_t = type_resolve(check_expr(m, e->a, sc, ctx));
@@ -992,7 +1092,7 @@ static void check_fn_body(Mod *m, Symbol *fn) {
     }
     CheckCtx ctx;
     ctx.fn_ret_type = fn->ret_type;
-    ctx.loop_depth = 0; ctx.expect_type = NULL;
+    ctx.loop_depth = 0; ctx.expect_type = NULL; ctx.call_expect = NULL;
     ctx.current_struct = NULL;
     if (fn->is_method && fn->owner_struct) {
         Symbol *owner = scope_lookup(m->global, fn->owner_struct);
@@ -1076,7 +1176,16 @@ SemaResult sema_analyze(Node *program) {
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
         switch (item->kind) {
-            case ND_STRUCT_DECL: declare_struct_shell(&m, item); break;
+            case ND_STRUCT_DECL:
+                if (is_generic_decl(item)) {
+                    if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->str); break; }
+                    Symbol *g = sym_new(SYM_STRUCT, item->str);
+                    g->is_generic = true;
+                    g->fn_node = item;
+                    for (size_t q = 0; q < item->a->list.len; q++) pv_push(&g->generic_params, xstrdup(((Node *)item->a->list.items[q])->str));
+                    scope_define(m.global, g);
+                } else declare_struct_shell(&m, item);
+                break;
             case ND_ENUM_DECL: {
                 Symbol *sym = sym_new(SYM_ENUM, item->str);
                 for (size_t j = 0; j < item->list.len; j++) pv_push(&sym->enum_variants, xstrdup(((Node *)item->list.items[j])->str));
@@ -1097,10 +1206,7 @@ SemaResult sema_analyze(Node *program) {
                     scope_define(m.global, g);
                     break;
                 }
-                Symbol *fn = declare_fn_signature(&m, item, NULL);
-                scope_define(m.global, fn);
-                pv_push(&out.functions, fn);
-                break;
+                break; /* signature is declared in pass 1c, once every struct shell exists */
             }
             case ND_USE_DECL: {
                 Symbol *target = scope_lookup(m.global, item->str);
@@ -1120,22 +1226,37 @@ SemaResult sema_analyze(Node *program) {
         }
     }
 
+    /* pass 1c: plain function signatures (they may mention generic struct instances) */
+    pv_init(&g_pending_conformance);
+    g_pass2_done = false;
+    for (size_t i = 0; i < program->list.len; i++) {
+        Node *item = program->list.items[i];
+        if (item->kind != ND_FN_DECL || item->list2.len > 0) continue;
+        if (scope_lookup_local(m.global, item->str)) continue; /* duplicate already reported in pass 1b */
+        Symbol *fn = declare_fn_signature(&m, item, NULL);
+        scope_define(m.global, fn);
+        pv_push(&out.functions, fn);
+    }
+
     /* pass 2: fill struct fields/methods, interface/trait signatures */
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
+        if (item->kind == ND_STRUCT_DECL && is_generic_decl(item)) continue;
         if (item->kind == ND_STRUCT_DECL) fill_struct_body(&m, item);
         else if (item->kind == ND_INTERFACE_DECL || item->kind == ND_TRAIT_DECL) fill_iface_or_trait(&m, item);
     }
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
-        if (item->kind == ND_STRUCT_DECL) check_conformance(&m, item);
+        if (item->kind == ND_STRUCT_DECL && !is_generic_decl(item)) check_conformance(&m, item);
     }
+    g_pass2_done = true;
+    for (size_t i = 0; i < g_pending_conformance.len; i++) check_conformance(&m, g_pending_conformance.items[i]);
 
     /* pass 3: check all function/method bodies */
     for (size_t i = 0; i < out.functions.len; i++) check_fn_body(&m, out.functions.items[i]);
 
     /* pass 3b: remaining top-level let/const (non-import initializers) */
-    CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL; top_ctx.loop_depth = 0; top_ctx.expect_type = NULL;
+    CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL; top_ctx.loop_depth = 0; top_ctx.expect_type = NULL; top_ctx.call_expect = NULL;
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
         if (item->kind == ND_LET && !(item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT))) {
