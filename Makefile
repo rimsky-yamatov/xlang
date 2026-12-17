@@ -23,8 +23,10 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -DX_DEFAULT_RUNTIME_DIR=\"$(RUNTIME_DIR)\" \
+	$(CC) $(CFLAGS) -MMD -MP -DX_DEFAULT_RUNTIME_DIR=\"$(RUNTIME_DIR)\" \
 	  -DX_DEFAULT_TOOLCHAIN_DIR=\"$(TOOLCHAIN_DIR)\" -I$(SRC_DIR) -c $< -o $@
+
+-include $(OBJS:.o=.d)
 
 $(BIN): $(OBJS)
 	$(CC) $(CFLAGS) -o $(BIN) $(OBJS)

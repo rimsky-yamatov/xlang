@@ -61,6 +61,14 @@ typedef struct {
 /* aborts the process with a message on allocation failure, same
  * fail-loudly philosophy as the compiler itself. */
 void *xrt_alloc(size_t n);
+
+/* Interface dispatch. Every struct instance starts with a pointer to its
+ * x_typeinfo; an interface-typed value is just that struct pointer. The
+ * typeinfo maps each interface the struct conforms to onto a vtable of
+ * method pointers (in the interface's declaration order). */
+typedef struct { int id; void *const *vt; } x_ifacemap;
+typedef struct { const char *name; const x_ifacemap *ifaces; } x_typeinfo;
+void *const *x_vt_lookup(const void *obj, int iface_id);
 void *xrt_realloc(void *p, size_t n);
 
 void xrt_set_args(int argc, char **argv);

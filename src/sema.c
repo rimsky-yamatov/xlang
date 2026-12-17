@@ -61,10 +61,29 @@ typedef struct {
     Scope *global;
 } Mod;
 
+static Mod *g_conform_mod = NULL;
+static bool sema_conforms(const char *struct_name, const char *iface_name) {
+    if (!g_conform_mod) return false;
+    Symbol *sym = scope_lookup(g_conform_mod->global, struct_name);
+    if (!sym || sym->kind != SYM_STRUCT || !sym->struct_info) return false;
+    StructInfo *si = sym->struct_info;
+    for (size_t i = 0; i < si->conformances.len; i++)
+        if (strcmp((char *)si->conformances.items[i], iface_name) == 0) return true;
+    return false;
+}
+
+static int interface_index(Mod *m, const char *name) {
+    for (size_t i = 0; i < m->out->interfaces.len; i++)
+        if (strcmp(((Symbol *)m->out->interfaces.items[i])->name, name) == 0) return (int)i;
+    return -1;
+}
+
 typedef struct {
     Type *fn_ret_type;
     StructInfo *current_struct; /* non-NULL while checking a method body */
     int loop_depth;             /* >0 while checking inside a for loop (break/continue) */
+    Type *expect_type;          /* type the expression being checked is expected to have
+                                   (let annotation, parameter, return); consumed by check_expr */
 } CheckCtx;
 
 static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name);
@@ -106,6 +125,11 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
             Symbol *sym = scope_lookup(m->global, te->str);
             if (sym && sym->kind == SYM_STRUCT) return type_struct_named(te->str);
             if (sym && sym->kind == SYM_ENUM) return type_enum_named(te->str);
+            if (sym && sym->kind == SYM_INTERFACE) return type_interface_named(te->str);
+            if (sym && sym->kind == SYM_TRAIT) {
+                diag_error(te->file, te->line, te->col, "trait '%s' cannot be used as a type (it refers to Self); use an interface", te->str);
+                return type_prim(T_UNKNOWN);
+            }
             diag_error(te->file, te->line, te->col, "unknown type '%s'", te->str);
             return type_prim(T_UNKNOWN);
         }
@@ -303,8 +327,9 @@ static Type *check_args_against(Mod *m, Node *call, PtrVec *param_types, const c
     size_t n = call->list.len < param_types->len ? call->list.len : param_types->len;
     for (size_t i = 0; i < n; i++) {
         Node *arg = call->list.items[i];
-        Type *at = check_expr(m, arg, sc, ctx);
         Type *pt = param_types->items[i];
+        ctx->expect_type = pt;
+        Type *at = check_expr(m, arg, sc, ctx);
         if (!type_unify(pt, at)) {
             diag_error(arg->file, arg->line, arg->col,
                        "argument %zu to '%s': expected %s, found %s",
@@ -507,6 +532,24 @@ static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
     if (callee->kind == ND_FIELD_ACCESS) {
         Node *base = callee->a;
         Type *base_t = type_resolve(check_expr(m, base, sc, ctx));
+        if (base_t->tag == T_INTERFACE) {
+            /* dynamic dispatch through the interface's vtable */
+            Symbol *isym = scope_lookup(m->global, base_t->name);
+            int iid = interface_index(m, base_t->name);
+            for (size_t k = 0; isym && iid >= 0 && k < isym->method_sigs.len; k++) {
+                Symbol *sig = isym->method_sigs.items[k];
+                if (strcmp(sig->name, callee->str) != 0) continue;
+                char qualified[256];
+                snprintf(qualified, sizeof(qualified), "%s.%s", base_t->name, callee->str);
+                check_args_against(m, call, &sig->param_types, qualified, sc, ctx);
+                call->sema_ref = sig;
+                call->ival = (long long)iid * 4096 + (long long)k + 1;
+                return sig->ret_type;
+            }
+            diag_error(callee->file, callee->line, callee->col, "interface '%s' has no method '%s'", base_t->name, callee->str);
+            for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
         StructInfo *si = struct_info_for_type(m, base_t);
         if (!si) {
             diag_error(callee->file, callee->line, callee->col, "cannot call method '%s' on non-struct type %s", callee->str, type_display(base_t));
@@ -596,6 +639,8 @@ static Type *check_unary(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
 
 static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
     Type *result;
+    Type *expected = ctx->expect_type;   /* only the immediate expression sees it */
+    ctx->expect_type = NULL;
     switch (e->kind) {
         case ND_INT_LIT: result = type_fresh_var(); break;
         case ND_FLOAT_LIT: result = type_fresh_var_default(type_prim(T_FLOAT)); break;
@@ -628,7 +673,20 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
         }
 
         case ND_ARRAY_LIT: {
-            if (e->list.len == 0) { result = type_array(type_fresh_var()); break; }
+            Type *exp_arr = expected ? type_resolve(expected) : NULL;
+            Type *exp_elem = (exp_arr && exp_arr->tag == T_ARRAY) ? exp_arr->elem : NULL;
+            if (e->list.len == 0) { result = exp_elem ? type_array(exp_elem) : type_array(type_fresh_var()); break; }
+            if (exp_elem) {
+                /* the declared element type (e.g. an interface) wins over the first element's */
+                for (size_t i = 0; i < e->list.len; i++) {
+                    Node *it = e->list.items[i];
+                    ctx->expect_type = exp_elem;
+                    Type *it_t = check_expr(m, it, sc, ctx);
+                    if (!type_unify(exp_elem, it_t)) diag_error(it->file, it->line, it->col, "array element type mismatch: expected %s, found %s", type_display(exp_elem), type_display(it_t));
+                }
+                result = type_array(exp_elem);
+                break;
+            }
             Type *elem = check_expr(m, e->list.items[0], sc, ctx);
             for (size_t i = 1; i < e->list.len; i++) {
                 Node *it = e->list.items[i];
@@ -709,10 +767,12 @@ static bool is_assignable(Node *e) {
 static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx) {
     switch (s->kind) {
         case ND_LET: {
+            Type *declared = s->type_ann ? type_expr_to_type(m, s->type_ann, NULL) : NULL;
+            ctx->expect_type = declared;
             Type *init_t = check_expr(m, s->a, sc, ctx);
             Type *final_t;
             if (s->type_ann) {
-                final_t = type_expr_to_type(m, s->type_ann, NULL);
+                final_t = declared;
                 if (!type_unify(final_t, init_t)) diag_error(s->file, s->line, s->col, "cannot initialize '%s' of type %s with value of type %s", s->str, type_display(final_t), type_display(init_t));
             } else {
                 final_t = init_t;
@@ -795,6 +855,7 @@ static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx) {
                         /* only functions with error-inclusive inferred return type reach here; nothing further to check */
                     }
                 } else {
+                    ctx->expect_type = ctx->fn_ret_type;
                     Type *rt = check_expr(m, s->a, sc, ctx);
                     if (!type_unify(ctx->fn_ret_type, rt)) diag_error(s->file, s->line, s->col, "return type mismatch: function returns %s, found %s", type_display(ctx->fn_ret_type), type_display(rt));
                 }
@@ -828,7 +889,7 @@ static void check_fn_body(Mod *m, Symbol *fn) {
     }
     CheckCtx ctx;
     ctx.fn_ret_type = fn->ret_type;
-    ctx.loop_depth = 0;
+    ctx.loop_depth = 0; ctx.expect_type = NULL;
     ctx.current_struct = NULL;
     if (fn->is_method && fn->owner_struct) {
         Symbol *owner = scope_lookup(m->global, fn->owner_struct);
@@ -886,6 +947,7 @@ static void handle_top_level_import(Mod *m, Node *let_node) {
 SemaResult sema_analyze(Node *program) {
     SemaResult out;
     pv_init(&out.structs);
+    pv_init(&out.interfaces);
     pv_init(&out.functions);
     pv_init(&out.enums);
     pv_init(&out.globals);
@@ -896,6 +958,8 @@ SemaResult sema_analyze(Node *program) {
     out.ok = true;
 
     Mod m; m.out = &out; m.global = out.global_scope;
+    g_conform_mod = &m;
+    type_conforms_hook = sema_conforms;
 
     /* pass 1a: imports (so functions can reference module aliases) */
     for (size_t i = 0; i < program->list.len; i++) {
@@ -917,7 +981,7 @@ SemaResult sema_analyze(Node *program) {
                 pv_push(&out.enums, sym);
                 break;
             }
-            case ND_INTERFACE_DECL: { Symbol *sym = sym_new(SYM_INTERFACE, item->str); scope_define(m.global, sym); break; }
+            case ND_INTERFACE_DECL: { Symbol *sym = sym_new(SYM_INTERFACE, item->str); scope_define(m.global, sym); pv_push(&out.interfaces, sym); break; }
             case ND_TRAIT_DECL: { Symbol *sym = sym_new(SYM_TRAIT, item->str); scope_define(m.global, sym); break; }
             case ND_FN_DECL: {
                 if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->str); break; }
@@ -959,7 +1023,7 @@ SemaResult sema_analyze(Node *program) {
     for (size_t i = 0; i < out.functions.len; i++) check_fn_body(&m, out.functions.items[i]);
 
     /* pass 3b: remaining top-level let/const (non-import initializers) */
-    CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL; top_ctx.loop_depth = 0;
+    CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL; top_ctx.loop_depth = 0; top_ctx.expect_type = NULL;
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
         if (item->kind == ND_LET && !(item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT))) {
@@ -981,5 +1045,6 @@ SemaResult sema_analyze(Node *program) {
     type_default_all_unbound();
 
     out.ok = !diag_has_errors();
+    g_conform_mod = NULL;
     return out;
 }

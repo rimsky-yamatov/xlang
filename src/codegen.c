@@ -61,6 +61,7 @@ static char *c_type(Type *t) {
         case T_ARRAY: return xstrdup("x_array*");
         case T_MAP: return xstrdup("x_map*");
         case T_STRUCT: { char *nm = mangle_struct(t->name); StrBuf sb; sb_init(&sb); sb_append(&sb, nm); sb_append_char(&sb, '*'); free(nm); return sb_take(&sb); }
+        case T_INTERFACE: return xstrdup("void*");
         case T_ENUM: return mangle_enum(t->name);
         case T_NULL: return xstrdup("void*");
         case T_SELF: return xstrdup("void*");
@@ -80,7 +81,7 @@ static char *default_value_expr(Type *t) {
         case T_BOOL: return xstrdup("false");
         case T_STRING: return xstrdup("(x_string){0}");
         case T_ERROR_T: return xstrdup("(x_error){0}");
-        case T_POINTER: case T_ARRAY: case T_MAP: case T_STRUCT: case T_NULL: case T_SELF:
+        case T_POINTER: case T_ARRAY: case T_MAP: case T_STRUCT: case T_INTERFACE: case T_NULL: case T_SELF:
             return xstrdup("NULL");
         case T_FLOAT: case T_FLOAT32: case T_FLOAT64:
             return xstrdup("0.0");
@@ -438,6 +439,26 @@ static char *gen_expr(Node *e) {
                 break;
             }
             if (callee->kind == ND_NS_ACCESS) { char *c = gen_ns_call(e); sb_append(&sb, c); free(c); break; }
+            if (callee->kind == ND_FIELD_ACCESS && e->ival > 0) {
+                /* interface method call: look the method up in the vtable */
+                Symbol *sig = (Symbol *)e->sema_ref;
+                int iid = (int)((e->ival - 1) / 4096), idx = (int)((e->ival - 1) % 4096);
+                char *base = gen_expr(callee->a);
+                char *obj = fresh_tmp("o");
+                char *ret = c_type(sig->ret_type ? sig->ret_type : type_prim(T_VOID));
+                StrBuf ptys; sb_init(&ptys); sb_append(&ptys, "void*");
+                StrBuf args; sb_init(&args); sb_append(&args, obj);
+                for (size_t i = 0; i < e->list.len; i++) {
+                    char *pt = c_type(sig->param_types.items[i]);
+                    sb_appendf(&ptys, ", %s", pt); free(pt);
+                    char *a = gen_expr(e->list.items[i]);
+                    sb_appendf(&args, ", %s", a); free(a);
+                }
+                sb_appendf(&sb, "({ void *%s = (void*)(%s); ((%s (*)(%s))x_vt_lookup(%s, %d)[%d])(%s); })",
+                           obj, base, ret, ptys.data, obj, iid, idx, args.data);
+                free(base); free(obj); free(ret); sb_free(&ptys); sb_free(&args);
+                break;
+            }
             if (callee->kind == ND_FIELD_ACCESS) {
                 Symbol *me = (Symbol *)e->sema_ref;
                 char *base = gen_struct_base(callee->a);
@@ -690,7 +711,8 @@ static void gen_fn_body(StrBuf *out, Symbol *fn) {
 
 static void gen_struct(StrBuf *out, StructInfo *si) {
     char *name = mangle_struct(si->name);
-    sb_appendf(out, "struct %s {\n", name);
+    sb_appendf(out, "extern const x_typeinfo %s_typeinfo;\n", name);
+    sb_appendf(out, "struct %s {\n    const x_typeinfo *__t; /* must stay the first member (interface dispatch) */\n", name);
     for (size_t i = 0; i < si->field_names.len; i++) {
         char *ct = c_type(si->field_types.items[i]);
         char *f = mangle_field(si->field_names.items[i]);
@@ -710,6 +732,7 @@ static void gen_struct(StrBuf *out, StructInfo *si) {
     }
     if (si->field_names.len == 0) sb_append(out, "void");
     sb_appendf(out, ") {\n    %s* self = (%s*)xrt_alloc(sizeof(%s));\n", name, name, name);
+    sb_appendf(out, "    self->__t = &%s_typeinfo;\n", name);
     for (size_t i = 0; i < si->field_names.len; i++) {
         char *f = mangle_field(si->field_names.items[i]);
         sb_appendf(out, "    self->%s = %s;\n", f, f);
@@ -779,6 +802,35 @@ char *codegen_generate(SemaResult *sema) {
         sb_append(&out, ";\n");
     }
     sb_append(&out, "\n");
+
+    /* interface vtables + per-struct type info */
+    for (size_t i = 0; i < sema->structs.len; i++) {
+        StructInfo *si = sema->structs.items[i];
+        char *sname = mangle_struct(si->name);
+        StrBuf maps; sb_init(&maps);
+        for (size_t k = 0; k < si->conformances.len; k++) {
+            const char *iname = si->conformances.items[k];
+            int iid = -1; Symbol *isym = NULL;
+            for (size_t q = 0; q < sema->interfaces.len; q++) {
+                Symbol *cand = sema->interfaces.items[q];
+                if (strcmp(cand->name, iname) == 0) { iid = (int)q; isym = cand; break; }
+            }
+            if (iid < 0) continue; /* traits have no vtable */
+            sb_appendf(&out, "static void *const %s_vt%d[] = {", sname, iid);
+            for (size_t j = 0; j < isym->method_sigs.len; j++) {
+                Symbol *want = isym->method_sigs.items[j];
+                char *mn = mangle_method(si->name, want->name);
+                sb_appendf(&out, "%s(void*)%s", j ? ", " : "", mn);
+                free(mn);
+            }
+            if (isym->method_sigs.len == 0) sb_append(&out, "0");
+            sb_append(&out, "};\n");
+            sb_appendf(&maps, "{%d, %s_vt%d}, ", iid, sname, iid);
+        }
+        sb_appendf(&out, "static const x_ifacemap %s_ifaces[] = { %s{0, 0} };\n", sname, maps.data);
+        sb_appendf(&out, "const x_typeinfo %s_typeinfo = { \"%s\", %s_ifaces };\n\n", sname, si->name, sname);
+        sb_free(&maps); free(sname);
+    }
 
     /* globals */
     for (size_t i = 0; i < sema->globals.len; i++) {

@@ -71,6 +71,7 @@ void scope_define(Scope *s, Symbol *sym);
 
 typedef struct {
     PtrVec structs;        /* StructInfo* */
+    PtrVec interfaces;     /* Symbol* SYM_INTERFACE, in declaration order (index = vtable id) */
     PtrVec functions;      /* Symbol* SYM_FN with bodies (free functions + methods) */
     PtrVec enums;          /* Symbol* SYM_ENUM */
     PtrVec globals;        /* Symbol* SYM_VAR, real top-level let/const (not module bindings) */

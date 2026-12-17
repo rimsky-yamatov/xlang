@@ -8,6 +8,15 @@ void *xrt_alloc(size_t n) {
     if (!p) { fprintf(stderr, "x runtime: out of memory (requested %zu bytes)\n", n); exit(1); }
     return p;
 }
+void *const *x_vt_lookup(const void *obj, int iface_id) {
+    if (!obj) { fprintf(stderr, "x runtime: method call on a null interface value\n"); exit(1); }
+    const x_typeinfo *ti = *(const x_typeinfo *const *)obj;
+    for (const x_ifacemap *m = ti->ifaces; m && m->vt; m++)
+        if (m->id == iface_id) return m->vt;
+    fprintf(stderr, "x runtime: %s does not implement the requested interface\n", ti->name);
+    exit(1);
+    return NULL;
+}
 void *xrt_realloc(void *p, size_t n) {
     void *r = realloc(p, n ? n : 1);
     if (!r) { fprintf(stderr, "x runtime: out of memory (requested %zu bytes)\n", n); exit(1); }

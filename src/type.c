@@ -56,6 +56,12 @@ Type *type_struct_named(const char *name) {
     t->name = xstrdup(name);
     return t;
 }
+bool (*type_conforms_hook)(const char *, const char *) = NULL;
+Type *type_interface_named(const char *name) {
+    Type *t = type_alloc(T_INTERFACE);
+    t->name = xstrdup(name);
+    return t;
+}
 Type *type_enum_named(const char *name) {
     Type *t = type_alloc(T_ENUM);
     t->name = xstrdup(name);
@@ -107,14 +113,19 @@ bool type_unify(Type *a, Type *b) {
     if (a->tag == T_UNKNOWN || b->tag == T_UNKNOWN) return true;
     if (a->tag == T_VAR) { a->var_bound = b; return true; }
     if (b->tag == T_VAR) { b->var_bound = a; return true; }
-    if (a->tag == T_NULL) return b->tag == T_POINTER || b->tag == T_STRUCT;
-    if (b->tag == T_NULL) return a->tag == T_POINTER || a->tag == T_STRUCT;
+    if (a->tag == T_NULL) return b->tag == T_POINTER || b->tag == T_STRUCT || b->tag == T_INTERFACE;
+    if (b->tag == T_NULL) return a->tag == T_POINTER || a->tag == T_STRUCT || a->tag == T_INTERFACE;
+    /* a struct value converts to an interface it declares conformance to */
+    if (a->tag == T_INTERFACE && b->tag == T_STRUCT)
+        return type_conforms_hook && type_conforms_hook(b->name, a->name);
+    if (a->tag == T_STRUCT && b->tag == T_INTERFACE)
+        return type_conforms_hook && type_conforms_hook(a->name, b->name);
     if (a->tag != b->tag) return false;
     switch (a->tag) {
         case T_POINTER: return type_unify(a->elem, b->elem);
         case T_ARRAY: return type_unify(a->elem, b->elem);
         case T_MAP: return type_unify(a->key, b->key) && type_unify(a->elem, b->elem);
-        case T_STRUCT: return strcmp(a->name, b->name) == 0;
+        case T_STRUCT: case T_INTERFACE: return strcmp(a->name, b->name) == 0;
         case T_ENUM: return strcmp(a->name, b->name) == 0;
         default: return true; /* matching primitive tags */
     }
@@ -128,7 +139,7 @@ bool type_equal(Type *a, Type *b) {
         case T_POINTER: return type_equal(a->elem, b->elem);
         case T_ARRAY: return type_equal(a->elem, b->elem);
         case T_MAP: return type_equal(a->key, b->key) && type_equal(a->elem, b->elem);
-        case T_STRUCT: return strcmp(a->name, b->name) == 0;
+        case T_STRUCT: case T_INTERFACE: return strcmp(a->name, b->name) == 0;
         case T_ENUM: return strcmp(a->name, b->name) == 0;
         default: return true;
     }
@@ -155,7 +166,7 @@ bool type_is_float(Type *t) {
 }
 bool type_is_pointerish(Type *t) {
     t = type_resolve(t);
-    return t->tag == T_POINTER || t->tag == T_STRUCT || t->tag == T_ARRAY || t->tag == T_MAP;
+    return t->tag == T_POINTER || t->tag == T_STRUCT || t->tag == T_INTERFACE || t->tag == T_ARRAY || t->tag == T_MAP;
 }
 
 static const char *PRIM_NAMES[] = {
@@ -177,32 +188,35 @@ Type *type_lookup_primitive_name(const char *name) {
 }
 
 const char *type_display(Type *t) {
-    static char buf[512];
+    /* rotating buffers: callers often format two types in one diagnostic */
+    static char pool[8][512];
+    static unsigned next = 0;
+    char *buf = pool[next++ & 7];
     t = type_resolve(t);
     switch (t->tag) {
         case T_POINTER: {
             char inner[400]; snprintf(inner, sizeof(inner), "%s", type_display(t->elem));
-            snprintf(buf, sizeof(buf), "*%s", inner);
+            snprintf(buf, 512, "*%s", inner);
             return buf;
         }
         case T_ARRAY: {
             char inner[400]; snprintf(inner, sizeof(inner), "%s", type_display(t->elem));
-            snprintf(buf, sizeof(buf), "array<%s>", inner);
+            snprintf(buf, 512, "array<%s>", inner);
             return buf;
         }
         case T_MAP: {
             char k[200], v[200];
             snprintf(k, sizeof(k), "%s", type_display(t->key));
             snprintf(v, sizeof(v), "%s", type_display(t->elem));
-            snprintf(buf, sizeof(buf), "map<%s,%s>", k, v);
+            snprintf(buf, 512, "map<%s,%s>", k, v);
             return buf;
         }
-        case T_STRUCT: snprintf(buf, sizeof(buf), "%s", t->name); return buf;
-        case T_ENUM: snprintf(buf, sizeof(buf), "%s", t->name); return buf;
-        case T_VAR: snprintf(buf, sizeof(buf), "<inferred>"); return buf;
-        case T_UNKNOWN: snprintf(buf, sizeof(buf), "<unknown>"); return buf;
+        case T_STRUCT: case T_INTERFACE: snprintf(buf, 512, "%s", t->name); return buf;
+        case T_ENUM: snprintf(buf, 512, "%s", t->name); return buf;
+        case T_VAR: snprintf(buf, 512, "<inferred>"); return buf;
+        case T_UNKNOWN: snprintf(buf, 512, "<unknown>"); return buf;
         default:
-            snprintf(buf, sizeof(buf), "%s", PRIM_NAMES[t->tag] ? PRIM_NAMES[t->tag] : "?");
+            snprintf(buf, 512, "%s", PRIM_NAMES[t->tag] ? PRIM_NAMES[t->tag] : "?");
             return buf;
     }
 }

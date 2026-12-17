@@ -16,6 +16,7 @@ typedef enum {
     T_ARRAY,
     T_MAP,
     T_STRUCT,
+    T_INTERFACE, /* a value of any struct that declares conformance (vtable dispatch) */
     T_ENUM,
     T_ERROR_T,   /* the builtin `error` type */
     T_NULL,      /* type of the `null` literal; unifies with pointer/struct */
@@ -44,6 +45,9 @@ Type *type_array(Type *elem);
 Type *type_map(Type *key, Type *val);
 Type *type_struct_named(const char *name);
 Type *type_enum_named(const char *name);
+Type *type_interface_named(const char *name);
+/* Set by sema: does struct `s` declare conformance to interface `i`? */
+extern bool (*type_conforms_hook)(const char *struct_name, const char *iface_name);
 Type *type_fresh_var(void);                       /* defaults to `int` if never constrained   */
 Type *type_fresh_var_default(Type *fallback);      /* defaults to `fallback` if never constrained */
 void type_default_all_unbound(void);               /* call once after inference to apply defaults */
