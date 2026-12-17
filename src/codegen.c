@@ -323,6 +323,20 @@ static char *gen_ns_call(Node *call) {
     return sb_take(&sb);
 }
 
+/* Struct values are heap references in the generated C, so a `.` whose
+ * base is a pointer-to-struct dereferences that pointer once first. */
+static char *gen_struct_base(Node *base) {
+    char *b = gen_expr(base);
+    Type *t = base->sema_type ? type_resolve((Type *)base->sema_type) : NULL;
+    if (t && t->tag == T_POINTER) {
+        StrBuf sb; sb_init(&sb);
+        sb_appendf(&sb, "(*%s)", b);
+        free(b);
+        return sb_take(&sb);
+    }
+    return b;
+}
+
 static char *gen_expr(Node *e) {
     StrBuf sb; sb_init(&sb);
     switch (e->kind) {
@@ -426,7 +440,7 @@ static char *gen_expr(Node *e) {
             if (callee->kind == ND_NS_ACCESS) { char *c = gen_ns_call(e); sb_append(&sb, c); free(c); break; }
             if (callee->kind == ND_FIELD_ACCESS) {
                 Symbol *me = (Symbol *)e->sema_ref;
-                char *base = gen_expr(callee->a);
+                char *base = gen_struct_base(callee->a);
                 char *fn = mangle_method(me->owner_struct, me->name);
                 StrBuf args; sb_init(&args);
                 sb_append(&args, base);
@@ -462,7 +476,7 @@ static char *gen_expr(Node *e) {
         }
 
         case ND_FIELD_ACCESS: {
-            char *base = gen_expr(e->a);
+            char *base = gen_struct_base(e->a);
             char *f = mangle_field(e->str);
             sb_appendf(&sb, "%s->%s", base, f);
             free(base); free(f);
@@ -503,6 +517,35 @@ static void gen_stmt(StrBuf *out, Node *s, int indent) {
             break;
         }
         case ND_ASSIGN: {
+            /* a[i] = v: array elements are not C lvalues (they live in a
+             * runtime-managed buffer), so lower to xstd_array_set_*. */
+            if (s->a->kind == ND_INDEX && s->a->a->sema_type &&
+                type_resolve((Type *)s->a->a->sema_type)->tag == T_ARRAY) {
+                Type *arr_t = type_resolve((Type *)s->a->a->sema_type);
+                ElemKind ek = elem_kind(arr_t->elem);
+                const char *suf = ek == EK_INT ? "i" : ek == EK_FLOAT ? "f" : "p";
+                char *base = gen_expr(s->a->a);
+                char *idx = gen_expr(s->a->b);
+                char *rv = NULL;
+                if (strcmp(s->str, "=") == 0) {
+                    rv = ek == EK_PTR ? box_ptr_arg(s->b) : gen_expr(s->b);
+                } else {
+                    char *cur = gen_expr(s->a);
+                    char *r = gen_expr(s->b);
+                    StrBuf v; sb_init(&v);
+                    if (arr_t->elem && type_resolve(arr_t->elem)->tag == T_STRING && strcmp(s->str, "+=") == 0) {
+                        sb_appendf(&v, "(void*)xstd_box_string(xstd_string_concat(%s, %s))", cur, r);
+                    } else {
+                        char op[3] = { s->str[0], 0, 0 };
+                        sb_appendf(&v, "(%s %s %s)", cur, op, r);
+                    }
+                    rv = sb_take(&v);
+                    free(cur); free(r);
+                }
+                sb_appendf(out, "xstd_array_set_%s(%s, %s, %s);\n", suf, base, idx, rv);
+                free(base); free(idx); free(rv);
+                break;
+            }
             char *lv = gen_expr(s->a);
             Type *lt = type_resolve(s->a->sema_type);
             if (strcmp(s->str, "+=") == 0 && lt->tag == T_STRING) {

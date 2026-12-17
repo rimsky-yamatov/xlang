@@ -268,6 +268,8 @@ static void check_conformance(Mod *m, Node *sd) {
 
 static StructInfo *struct_info_for_type(Mod *m, Type *t) {
     t = type_resolve(t);
+    /* `.` auto-dereferences pointers to structs, so p.x works for p: *P */
+    if (t->tag == T_POINTER && t->elem) t = type_resolve(t->elem);
     if (t->tag != T_STRUCT) return NULL;
     Symbol *sym = scope_lookup(m->global, t->name);
     if (!sym || sym->kind != SYM_STRUCT) return NULL;
