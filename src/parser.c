@@ -315,6 +315,10 @@ static Node *parse_stmt(Parser *p) {
     if (t->kind == TK_CONST) { advance_p(p); return parse_let(p, true, line, col); }
     if (t->kind == TK_IF) return parse_if(p);
     if (t->kind == TK_FOR) return parse_for(p);
+    if (t->kind == TK_BREAK || t->kind == TK_CONTINUE) {
+        advance_p(p);
+        return node_new(t->kind == TK_BREAK ? ND_BREAK : ND_CONTINUE, p->file, line, col);
+    }
     if (t->kind == TK_RETURN) {
         advance_p(p);
         Node *n = node_new(ND_RETURN, p->file, line, col);

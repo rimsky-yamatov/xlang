@@ -627,6 +627,8 @@ static void gen_stmt(StrBuf *out, Node *s, int indent) {
             free(itmp); free(ii); free(v);
             break;
         }
+        case ND_BREAK: sb_append(out, "break;\n"); break;
+        case ND_CONTINUE: sb_append(out, "continue;\n"); break;
         case ND_RETURN: {
             if (s->a) {
                 char *v = gen_expr(s->a);

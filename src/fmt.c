@@ -146,6 +146,8 @@ static void fmt_stmt(StrBuf *out, Node *s, int indent) {
             fmt_block(out, s->b, indent + 1);
             ind(out, indent); sb_append(out, "}\n");
             break;
+        case ND_BREAK: sb_append(out, "break\n"); break;
+        case ND_CONTINUE: sb_append(out, "continue\n"); break;
         case ND_RETURN:
             sb_append(out, "return");
             if (s->a) { sb_append_char(out, ' '); fmt_expr(out, s->a); }

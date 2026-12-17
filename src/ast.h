@@ -31,6 +31,8 @@ typedef enum {
     ND_FOR_COND,       /* a=cond b=body                                            */
     ND_FOR_IN,         /* str=loopvar a=iterable b=body                            */
     ND_RETURN,         /* a=expr (nullable)                                        */
+    ND_BREAK,          /* (no payload)                                             */
+    ND_CONTINUE,       /* (no payload)                                             */
 
     ND_INT_LIT,        /* ival                                                     */
     ND_FLOAT_LIT,      /* fval                                                     */

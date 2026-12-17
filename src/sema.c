@@ -64,6 +64,7 @@ typedef struct {
 typedef struct {
     Type *fn_ret_type;
     StructInfo *current_struct; /* non-NULL while checking a method body */
+    int loop_depth;             /* >0 while checking inside a for loop (break/continue) */
 } CheckCtx;
 
 static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name);
@@ -762,7 +763,9 @@ static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx) {
         case ND_FOR_COND: {
             Type *ct = check_expr(m, s->a, sc, ctx);
             if (!type_unify(ct, type_prim(T_BOOL))) diag_error(s->a->file, s->a->line, s->a->col, "for-condition must be bool, found %s", type_display(ct));
+            ctx->loop_depth++;
             check_block(m, s->b, sc, ctx);
+            ctx->loop_depth--;
             break;
         }
         case ND_FOR_IN: {
@@ -775,9 +778,15 @@ static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx) {
             Symbol *var = sym_new(SYM_VAR, s->str);
             var->type = elem_t;
             scope_define(body_sc, var);
+            ctx->loop_depth++;
             for (size_t i = 0; i < s->b->list.len; i++) check_stmt(m, s->b->list.items[i], body_sc, ctx);
+            ctx->loop_depth--;
             break;
         }
+        case ND_BREAK: case ND_CONTINUE:
+            if (ctx->loop_depth == 0)
+                diag_error(s->file, s->line, s->col, "'%s' outside of a for loop", s->kind == ND_BREAK ? "break" : "continue");
+            break;
         case ND_RETURN: {
             if (s->a) {
                 if (call_is_error_ctor(s->a)) {
@@ -819,6 +828,7 @@ static void check_fn_body(Mod *m, Symbol *fn) {
     }
     CheckCtx ctx;
     ctx.fn_ret_type = fn->ret_type;
+    ctx.loop_depth = 0;
     ctx.current_struct = NULL;
     if (fn->is_method && fn->owner_struct) {
         Symbol *owner = scope_lookup(m->global, fn->owner_struct);
@@ -949,7 +959,7 @@ SemaResult sema_analyze(Node *program) {
     for (size_t i = 0; i < out.functions.len; i++) check_fn_body(&m, out.functions.items[i]);
 
     /* pass 3b: remaining top-level let/const (non-import initializers) */
-    CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL;
+    CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL; top_ctx.loop_depth = 0;
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
         if (item->kind == ND_LET && !(item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT))) {

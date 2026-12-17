@@ -48,6 +48,7 @@ typedef struct { const char *word; TokenKind kind; } KwEntry;
 static const KwEntry KEYWORDS[] = {
     {"let", TK_LET}, {"const", TK_CONST}, {"fn", TK_FN}, {"if", TK_IF},
     {"else", TK_ELSE}, {"for", TK_FOR}, {"in", TK_IN}, {"return", TK_RETURN},
+    {"break", TK_BREAK}, {"continue", TK_CONTINUE},
     {"struct", TK_STRUCT}, {"interface", TK_INTERFACE}, {"trait", TK_TRAIT},
     {"use", TK_USE}, {"as", TK_AS}, {"null", TK_NULL},
     {"true", TK_TRUE}, {"false", TK_FALSE}, {"enum", TK_ENUM},
@@ -293,6 +294,7 @@ const char *token_kind_name(TokenKind k) {
         case TK_LET: return "'let'"; case TK_CONST: return "'const'";
         case TK_FN: return "'fn'"; case TK_IF: return "'if'"; case TK_ELSE: return "'else'";
         case TK_FOR: return "'for'"; case TK_IN: return "'in'"; case TK_RETURN: return "'return'";
+        case TK_BREAK: return "'break'"; case TK_CONTINUE: return "'continue'";
         case TK_STRUCT: return "'struct'"; case TK_INTERFACE: return "'interface'";
         case TK_TRAIT: return "'trait'"; case TK_USE: return "'use'"; case TK_AS: return "'as'";
         case TK_NULL: return "'null'"; case TK_TRUE: return "'true'"; case TK_FALSE: return "'false'";

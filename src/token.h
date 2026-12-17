@@ -14,7 +14,7 @@ typedef enum {
     /* keywords */
     TK_LET, TK_CONST, TK_FN, TK_IF, TK_ELSE, TK_FOR, TK_IN, TK_RETURN,
     TK_STRUCT, TK_INTERFACE, TK_TRAIT, TK_USE, TK_AS, TK_NULL,
-    TK_TRUE, TK_FALSE, TK_ENUM,
+    TK_TRUE, TK_FALSE, TK_ENUM, TK_BREAK, TK_CONTINUE,
 
     /* punctuation / operators */
     TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH, TK_PERCENT,
