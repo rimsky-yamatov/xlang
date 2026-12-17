@@ -6,7 +6,7 @@
 
 const char *BUILTIN_STD_MODULE_NAMES[] = {
     "io", "string", "array", "map", "mem", "os", "fs", "path", "random",
-    "http", "zip", "sqlite3", NULL
+    "http", "zip", "sqlite3", "test", NULL
 };
 
 static Symbol *sym_new(SymKind kind, const char *name) {
@@ -177,6 +177,14 @@ static Symbol *build_zip(void) {
     return m;
 }
 
+static Symbol *build_test(void) {
+    Symbol *m = module_new("test");
+    def_fn(m->module_scope, "assert", "xstd_test_assert", T(T_VOID), 2, T(T_BOOL), T(T_STRING));
+    def_fn(m->module_scope, "eq_int", "xstd_test_eq_int", T(T_VOID), 3, T(T_INT), T(T_INT), T(T_STRING));
+    def_fn(m->module_scope, "eq_str", "xstd_test_eq_str", T(T_VOID), 3, T(T_STRING), T(T_STRING), T(T_STRING));
+    return m;
+}
+
 static Symbol *build_sqlite3(void) {
     Symbol *m = module_new("sqlite3");
     def_fn(m->module_scope, "open", "xstd_sqlite3_open", PTR(T(T_UINT8)), 1, T(T_STRING));
@@ -202,5 +210,6 @@ Symbol *builtins_lookup_std_module(const char *dotted_name) {
     if (strcmp(short_name, "http") == 0) return build_http();
     if (strcmp(short_name, "zip") == 0) return build_zip();
     if (strcmp(short_name, "sqlite3") == 0) return build_sqlite3();
+    if (strcmp(short_name, "test") == 0) return build_test();
     return NULL;
 }

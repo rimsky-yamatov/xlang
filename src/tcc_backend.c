@@ -198,6 +198,7 @@ static const ModuleMap MODULE_MAP[] = {
     {"http", "std_http.c", "curl"},
     {"zip", "std_zip.c", "z"},
     {"sqlite3", "std_sqlite3.c", "sqlite3"},
+    {"test", "std_test.c", NULL},
 };
 #define MODULE_MAP_N (sizeof(MODULE_MAP) / sizeof(MODULE_MAP[0]))
 
