@@ -57,6 +57,15 @@ extensions. The standard library lives in the toolchain, not in each project.
 - **Interfaces are types.** A struct declares `struct Sq : Shape`; any such struct can be
   passed, stored in `array<Shape>`, or returned as `Shape`. Calls go through a vtable.
   Traits (which use `Self`) are compile-time only and cannot be used as types.
+- **Generics** (monomorphized, one copy per distinct type-argument list):
+  - Functions: `fn first<T>(items: array<T>) T { ... }`. Type arguments are inferred
+    from the call's arguments (`first([1, 2])`).
+  - Structs: `struct Stack<T> { items: array<T> ... }`, used as `Stack<int>`. Constructing
+    one takes the type arguments from the annotation (`let s: Stack<int> = Stack([])`)
+    or infers them from the field values (`Pair(5, "five")`).
+  - Generic methods, explicit call-site type arguments (`f<int>(x)`), and constraints
+    on type parameters are not supported. The body of a generic function is only
+    checked when it is instantiated.
 - Struct values are heap references (`X_Foo*` in C). Every struct begins with a hidden
   type-info pointer used for interface dispatch.
 - `x test` builds and runs every `tests/*.x`; a test passes when it exits with status 0.
@@ -70,7 +79,7 @@ and are linked only for programs that import them.
 
 ## Not implemented yet
 
-- Generics, null-safety, concurrency, a C ABI, and self-hosting.
+- Null-safety, concurrency, a C ABI, and self-hosting.
 - `std.sqlite3` row iteration (only `exec`, `query_int`, `query_string`).
 - `std.http`, `std.zip`, `std.sqlite3` were not rebuilt/tested in the last revision of
   this repository (no dev headers were available in the build environment).

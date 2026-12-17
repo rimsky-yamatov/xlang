@@ -145,12 +145,12 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
             Type *prim = type_lookup_primitive_name(te->str);
             if (prim) return prim;
             Symbol *sym = scope_lookup(m->global, te->str);
-            if (sym && sym->kind == SYM_STRUCT) return type_struct_named(te->str);
-            if (sym && sym->kind == SYM_ENUM) return type_enum_named(te->str);
             if (sym && sym->kind == SYM_STRUCT && sym->is_generic) {
                 diag_error(te->file, te->line, te->col, "generic struct '%s' needs type arguments, e.g. %s<int>", te->str, te->str);
                 return type_prim(T_UNKNOWN);
             }
+            if (sym && sym->kind == SYM_STRUCT) return type_struct_named(te->str);
+            if (sym && sym->kind == SYM_ENUM) return type_enum_named(te->str);
             if (sym && sym->kind == SYM_INTERFACE) return type_interface_named(te->str);
             if (sym && sym->kind == SYM_TRAIT) {
                 diag_error(te->file, te->line, te->col, "trait '%s' cannot be used as a type (it refers to Self); use an interface", te->str);
