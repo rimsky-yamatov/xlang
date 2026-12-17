@@ -174,12 +174,12 @@ static int cmd_init(const char *name) {
     snprintf(buf, sizeof(buf), "%s", name); mkdir_p(buf);
     snprintf(buf, sizeof(buf), "%s%ssrc", name, X_PATH_SEP); mkdir_p(buf);
     snprintf(buf, sizeof(buf), "%s%sproject%sexpansion", name, X_PATH_SEP, X_PATH_SEP); mkdir_p(buf);
-    const char *std_mods[] = {"std.io","std.string","std.array","std.map","std.os","std.fs",
-                               "std.path","std.mem","std.random","std.http","std.zip","std.sqlite3"};
-    for (size_t i = 0; i < sizeof(std_mods)/sizeof(std_mods[0]); i++) {
-        snprintf(buf, sizeof(buf), "%s%sproject%sexpansion%s%s", name, X_PATH_SEP, X_PATH_SEP, X_PATH_SEP, std_mods[i]);
-        mkdir_p(buf);
-    }
+    /* The standard library is part of the toolchain (runtime/), not of each
+     * project: `x std` lists it. Only third-party extensions live here. */
+    snprintf(buf, sizeof(buf), "%s%sproject%sexpansion%s.gitkeep", name, X_PATH_SEP, X_PATH_SEP, X_PATH_SEP);
+    write_file_or_die(buf, "");
+    snprintf(buf, sizeof(buf), "%s%s.gitignore", name, X_PATH_SEP);
+    write_file_or_die(buf, "/build/\n");
     snprintf(buf, sizeof(buf), "%s%ssrc%smain.x", name, X_PATH_SEP, X_PATH_SEP);
     write_file_or_die(buf, "const io = @import(\"std.io\")\n\nfn main() {\n  io::println(\"Hello, World!\")\n}\n");
     snprintf(buf, sizeof(buf), "%s%sx.toml", name, X_PATH_SEP);
@@ -187,6 +187,7 @@ static int cmd_init(const char *name) {
     snprintf(toml, sizeof(toml), "name = \"%s\"\nversion = \"0.1.0\"\n", name);
     write_file_or_die(buf, toml);
     printf("Created new X project '%s'\n", name);
+    printf("  (standard library ships with the toolchain: run `x std` to list it)\n");
     printf("  cd %s && x run\n", name);
     return 0;
 }
@@ -355,11 +356,53 @@ static int cmd_list(void) {
     return 0;
 }
 
+
+/* ---------------- x std ---------------- */
+#include "builtins.h"
+
+static void print_std_module(const char *short_name) {
+    char dotted[64]; snprintf(dotted, sizeof(dotted), "std.%s", short_name);
+    Symbol *m = builtins_lookup_std_module(dotted);
+    if (!m || !m->module_scope) { printf("std.%s\n", short_name); return; }
+    printf("std.%s\n", short_name);
+    int n = 0;
+    for (size_t i = 0; i < m->module_scope->symbols.len; i++) {
+        Symbol *f = m->module_scope->symbols.items[i];
+        if (f->kind != SYM_FN) continue;
+        StrBuf sb; sb_init(&sb);
+        sb_appendf(&sb, "  %s::%s(", short_name, f->name);
+        for (size_t p = 0; p < f->param_types.len; p++) {
+            if (p) sb_append(&sb, ", ");
+            sb_append(&sb, type_display(f->param_types.items[p]));
+        }
+        sb_append(&sb, ")");
+        if (f->ret_type) sb_appendf(&sb, " %s", type_display(f->ret_type));
+        printf("%s\n", sb.data);
+        sb_free(&sb);
+        n++;
+    }
+    if (n == 0) printf("  (generic module: signatures depend on the element type, e.g. push/get/set/len)\n");
+}
+
+static int cmd_std(const char *module) {
+    type_system_init();
+    if (module) {
+        const char *name = strncmp(module, "std.", 4) == 0 ? module + 4 : module;
+        for (int i = 0; BUILTIN_STD_MODULE_NAMES[i]; i++)
+            if (strcmp(BUILTIN_STD_MODULE_NAMES[i], name) == 0) { print_std_module(name); return 0; }
+        fprintf(stderr, "x: unknown standard module '%s'\n", module);
+        return 1;
+    }
+    for (int i = 0; BUILTIN_STD_MODULE_NAMES[i]; i++) print_std_module(BUILTIN_STD_MODULE_NAMES[i]);
+    return 0;
+}
+
 static void print_help(void) {
     printf(
         "x - the X language toolchain (%s)\n\n"
         "USAGE:\n"
-        "  x init <name>       create a new project\n"
+        "  x new <name>        create a new project (alias: x init)\n"
+        "  x std [module]      list the standard library and its signatures\n"
         "  x get <url>         fetch an extension into project/expansion/\n"
         "  x remove <name>     remove an extension\n"
         "  x list              list installed extensions\n"
@@ -457,7 +500,8 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) { printf("x %s\n", X_VERSION); return 0; }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) { print_help(); return 0; }
-    if (strcmp(cmd, "init") == 0) {
+    if (strcmp(cmd, "std") == 0) return cmd_std(argc > 2 ? argv[2] : NULL);
+    if (strcmp(cmd, "init") == 0 || strcmp(cmd, "new") == 0) {
         if (argc < 3) { fprintf(stderr, "usage: x init <name>\n"); return 1; }
         return cmd_init(argv[2]);
     }
