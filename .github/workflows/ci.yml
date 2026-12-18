@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux (build, test, bundle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build the compiler and the bundled TinyCC
+        run: make
+
+      - name: Run the test suite
+        run: make test
+
+      - name: Type-check every example
+        run: |
+          for f in examples/*.x; do
+            echo "== $f"
+            ./x check "$f"
+          done
+
+      - name: A fresh project builds and runs
+        run: |
+          ./x new /tmp/smoke
+          cd /tmp/smoke
+          "$GITHUB_WORKSPACE/x" run | tee out.txt
+          grep -q "Hello, World!" out.txt
+          test -f expansion/std/io/std_io.c
+
+      - name: Build the distribution zip
+        run: make dist
+
+      - name: The distribution works on its own
+        run: |
+          mkdir /tmp/dist && unzip -q dist/xlang-*.zip -d /tmp/dist
+          # hide the in-tree toolchain/runtime so only the bundle can be used
+          mv toolchain toolchain.hidden && mv runtime runtime.hidden
+          /tmp/dist/xlang/x new /tmp/dist-smoke
+          cd /tmp/dist-smoke
+          /tmp/dist/xlang/x run | grep -q "Hello, World!"
+          cd "$GITHUB_WORKSPACE"
+          mv toolchain.hidden toolchain && mv runtime.hidden runtime
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xlang-linux
+          path: dist/*.zip
+
+  macos:
+    name: macOS (experimental)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: make
+      - run: make test
+
+  windows:
+    name: Windows (experimental)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc make
+          path-type: inherit
+      - name: Build x.exe and the bundled TinyCC
+        shell: msys2 {0}
+        run: cmd.exe //c build.bat
+      - name: Run the test suite
+        shell: cmd
+        run: x.exe test

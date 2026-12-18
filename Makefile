@@ -13,7 +13,7 @@ TCC_SRC := $(ROOT)/third_party/tinycc
 TCC_BUILD := $(ROOT)/build/tcc
 TCC_BIN := $(TOOLCHAIN_DIR)/tcc/bin/tcc
 
-.PHONY: all toolchain clean distclean install windows test
+.PHONY: all toolchain clean distclean install windows test dist
 
 # `make` builds the X driver AND the bundled TinyCC (from the submodule).
 all: toolchain $(BIN)
@@ -41,6 +41,16 @@ $(TCC_BIN):
 
 test: all
 	./$(BIN) test
+
+# Self-contained distribution: x + runtime + bundled TinyCC (relocatable).
+dist: all
+	rm -rf dist/xlang
+	mkdir -p dist/xlang/toolchain
+	cp $(BIN) README.md dist/xlang/
+	cp -r runtime examples dist/xlang/
+	cp -r $(TOOLCHAIN_DIR)/tcc dist/xlang/toolchain/
+	cd dist && rm -f xlang-*.zip && zip -qr xlang-$$(uname -s | tr A-Z a-z)-$$(uname -m).zip xlang
+	@echo "Built dist/xlang-$$(uname -s | tr A-Z a-z)-$$(uname -m).zip"
 
 # Cross-compiles x.exe from Linux/macOS using MinGW-w64.
 windows:
