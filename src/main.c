@@ -472,7 +472,7 @@ static void print_std_module_to(FILE *out, const char *short_name) {
     if (n == 0) fprintf(out, "  (generic module: signatures depend on the element type, e.g. push/get/set/len)\n");
     if (strcmp(short_name, "sync") == 0) {
         fprintf(out, "  sync::chan(int) chan<T>\n  sync::send(chan<T>, T) void\n  sync::recv(chan<T>) T\n"
-               "  sync::close(chan<T>) void\n  sync::drained(chan<T>) bool\n  (and the statement `spawn f(args)`, which yields an int thread id)\n");
+               "  sync::close(chan<T>) void\n  sync::drained(chan<T>) bool\n  sync::wait(chan<T>) bool\n  (and the statement `spawn f(args)`, which yields an int thread id)\n");
     }
 }
 static void print_std_module(const char *short_name) { print_std_module_to(stdout, short_name); }

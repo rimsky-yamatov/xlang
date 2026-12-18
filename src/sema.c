@@ -432,7 +432,7 @@ static bool is_generic_module_call(Symbol *mod_sym, const char *member) {
     if (strcmp(mn, "array") == 0) return true;
     if (strcmp(mn, "sync") == 0)
         return strcmp(member, "chan") == 0 || strcmp(member, "send") == 0 || strcmp(member, "recv") == 0 ||
-               strcmp(member, "close") == 0 || strcmp(member, "drained") == 0;
+               strcmp(member, "close") == 0 || strcmp(member, "drained") == 0 || strcmp(member, "wait") == 0;
     if (strcmp(mn, "map") == 0) return true;
     if (strcmp(mn, "io") == 0) return strcmp(member, "println") == 0 || strcmp(member, "print") == 0 || strcmp(member, "eprintln") == 0;
     if (strcmp(mn, "mem") == 0) return strcmp(member, "free") == 0;
@@ -463,7 +463,7 @@ static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char 
         }
         if (args->len != 1) diag_error(call->file, call->line, call->col, "sync::%s(chan) takes 1 argument", member);
         if (strcmp(member, "recv") == 0) return ch_t->elem;
-        if (strcmp(member, "drained") == 0) return type_prim(T_BOOL);
+        if (strcmp(member, "drained") == 0 || strcmp(member, "wait") == 0) return type_prim(T_BOOL);
         return type_prim(T_VOID); /* close */
     }
 

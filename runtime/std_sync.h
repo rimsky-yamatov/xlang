@@ -25,5 +25,8 @@ double xstd_sync_recv_f(x_chan *c);
 void *xstd_sync_recv_p(x_chan *c);
 void xstd_sync_close(x_chan *c);
 bool xstd_sync_drained(x_chan *c); /* closed and empty: nothing more will arrive */
+/* Blocks until a value is available (true) or the channel is closed and empty
+ * (false). `for sync::wait(c) { let v = sync::recv(c) ... }` is the receive loop. */
+bool xstd_sync_wait(x_chan *c);
 
 #endif

@@ -93,8 +93,10 @@ edit them) and fall back to the toolchain's copy otherwise. `x std install` refr
   - `let h = spawn worker(a, b)` runs a plain function on a new OS thread and yields an
     int thread id; `sync::join(h)` waits for it.
   - `chan<T>`: `sync::chan(capacity)`, `sync::send(c, v)`, `sync::recv(c)`,
-    `sync::close(c)`, `sync::drained(c)` (closed and empty). Capacity is at least 1;
-    `recv` on a drained channel returns the zero value.
+    `sync::close(c)`, `sync::wait(c)` (blocks until a value is available, or returns false once
+    the channel is closed and empty: `for sync::wait(c) { let v = sync::recv(c) ... }`),
+    `sync::drained(c)`. Capacity is at least 1; `recv` on a drained channel returns the zero value.
+    With several consumers on one channel `wait` can race with another `recv`.
   - `sync::mutex()`, `sync::lock(m)`, `sync::unlock(m)`, `sync::sleep_ms(n)`.
   - There is no `select`, and memory is shared: protect shared structs with a mutex or
     pass them through channels. Spawned functions cannot be methods.

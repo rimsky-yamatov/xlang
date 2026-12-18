@@ -56,11 +56,8 @@ fn main() {
   let words: chan<string> = sync::chan(1)
   let g = spawn greeter(words)
   let joined = ""
-  for !sync::drained(words) {
-    let w = sync::recv(words)
-    if w != "" {
-      joined += w + " "
-    }
+  for sync::wait(words) {
+    joined += sync::recv(words) + " "
   }
   sync::join(g)
   t::eq_str(joined, "hello world ", "string channel with close/drained")

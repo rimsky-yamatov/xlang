@@ -179,3 +179,11 @@ bool xstd_sync_drained(x_chan *c) {
     mtx_unlock_(&c->lock);
     return d;
 }
+
+bool xstd_sync_wait(x_chan *c) {
+    mtx_lock_(&c->lock);
+    while (c->count == 0 && !c->closed) cnd_wait_(&c->not_empty, &c->lock);
+    bool has = c->count > 0;
+    mtx_unlock_(&c->lock);
+    return has;
+}
