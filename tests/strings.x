@@ -1,5 +1,5 @@
-const io = @import("std.io")
-const str = @import("std.string")
+const io = @import("std/io")
+const str = @import("std/string")
 
 fn main() {
   if str::upper("abc") == "ABC" {

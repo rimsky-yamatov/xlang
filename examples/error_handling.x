@@ -1,5 +1,5 @@
-const io = @import("std.io")
-const fs = @import("std.fs")
+const io = @import("std/io")
+const fs = @import("std/fs")
 
 struct User {
   name: string

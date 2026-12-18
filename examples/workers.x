@@ -1,5 +1,5 @@
-const io = @import("std.io")
-const sync = @import("std.sync")
+const io = @import("std/io")
+const sync = @import("std/sync")
 
 fn square_all(input: chan<int>, output: chan<int>) {
   for sync::wait(input) {

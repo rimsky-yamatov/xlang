@@ -1,4 +1,4 @@
-const io = @import("std.io")
+const io = @import("std/io")
 
 interface Printable {
   fn print()

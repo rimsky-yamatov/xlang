@@ -1,4 +1,4 @@
-const t = @import("std.test")
+const t = @import("std/test")
 
 fn main() {
   let sum = 0

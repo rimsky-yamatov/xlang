@@ -1,5 +1,5 @@
-const t = @import("std.test")
-const arr = @import("std.array")
+const t = @import("std/test")
+const arr = @import("std/array")
 
 struct Stack<T> {
   items: array<T>

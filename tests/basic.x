@@ -1,4 +1,4 @@
-const io = @import("std.io")
+const io = @import("std/io")
 
 fn add(a: int, b: int) int {
   return a + b

@@ -1,4 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
 #include "sema.h"
+#include <sys/stat.h>
 #include "builtins.h"
 #include <string.h>
 #include <stdio.h>
@@ -449,10 +451,10 @@ static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char 
             else { Type *ct = check_expr(m, args->items[0], sc, ctx); if (!type_is_integer(type_force_default(ct))) diag_error(call->file, call->line, call->col, "channel capacity must be an integer, found %s", type_display(ct)); }
             return type_chan(type_fresh_var());
         }
-        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std.sync::%s requires a channel argument", member); return type_prim(T_UNKNOWN); }
+        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std/sync::%s requires a channel argument", member); return type_prim(T_UNKNOWN); }
         Type *ch_t = type_resolve(check_expr(m, args->items[0], sc, ctx));
         if (ch_t->tag != T_CHAN) {
-            diag_error(call->file, call->line, call->col, "std.sync::%s expects a chan<T>, found %s", member, type_display(ch_t));
+            diag_error(call->file, call->line, call->col, "std/sync::%s expects a chan<T>, found %s", member, type_display(ch_t));
             for (size_t i = 1; i < args->len; i++) check_expr(m, args->items[i], sc, ctx);
             return type_prim(T_UNKNOWN);
         }
@@ -472,10 +474,10 @@ static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char 
             if (args->len != 0) diag_error(call->file, call->line, call->col, "array::new() takes no arguments");
             return type_array(type_fresh_var());
         }
-        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std.array::%s requires an array argument", member); return type_prim(T_UNKNOWN); }
+        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std/array::%s requires an array argument", member); return type_prim(T_UNKNOWN); }
         Type *arr_t = type_resolve(check_expr(m, args->items[0], sc, ctx));
         if (arr_t->tag != T_ARRAY) {
-            diag_error(call->file, call->line, call->col, "std.array::%s expects an array, found %s", member, type_display(arr_t));
+            diag_error(call->file, call->line, call->col, "std/array::%s expects an array, found %s", member, type_display(arr_t));
             for (size_t i = 1; i < args->len; i++) check_expr(m, args->items[i], sc, ctx);
             return type_prim(T_UNKNOWN);
         }
@@ -507,7 +509,7 @@ static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char 
             }
             return type_prim(T_VOID);
         }
-        diag_error(call->file, call->line, call->col, "unknown std.array function '%s'", member);
+        diag_error(call->file, call->line, call->col, "unknown std/array function '%s'", member);
         return type_prim(T_UNKNOWN);
     }
 
@@ -516,10 +518,10 @@ static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char 
             if (args->len != 0) diag_error(call->file, call->line, call->col, "map::new() takes no arguments");
             return type_map(type_prim(T_STRING), type_fresh_var());
         }
-        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std.map::%s requires a map argument", member); return type_prim(T_UNKNOWN); }
+        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std/map::%s requires a map argument", member); return type_prim(T_UNKNOWN); }
         Type *map_t = type_resolve(check_expr(m, args->items[0], sc, ctx));
         if (map_t->tag != T_MAP) {
-            diag_error(call->file, call->line, call->col, "std.map::%s expects a map, found %s", member, type_display(map_t));
+            diag_error(call->file, call->line, call->col, "std/map::%s expects a map, found %s", member, type_display(map_t));
             for (size_t i = 1; i < args->len; i++) check_expr(m, args->items[i], sc, ctx);
             return type_prim(T_UNKNOWN);
         }
@@ -545,7 +547,7 @@ static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char 
             return type_prim(T_BOOL);
         }
         if (strcmp(member, "len") == 0) { if (args->len != 1) diag_error(call->file, call->line, call->col, "map::len(map) takes 1 argument"); return type_prim(T_INT); }
-        diag_error(call->file, call->line, call->col, "unknown std.map function '%s'", member);
+        diag_error(call->file, call->line, call->col, "unknown std/map function '%s'", member);
         return type_prim(T_UNKNOWN);
     }
 
@@ -1026,7 +1028,7 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
                 Symbol *g = m->global->symbols.items[i];
                 if (g->kind == SYM_MODULE && g->std_module_name && strcmp(g->std_module_name, "sync") == 0) have_sync = true;
             }
-            if (!have_sync) diag_error(e->file, e->line, e->col, "spawn needs the sync module: const sync = @import(\"std.sync\")");
+            if (!have_sync) diag_error(e->file, e->line, e->col, "spawn needs the sync module: const sync = @import(\"std/sync\")");
             if (call->kind != ND_CALL || call->a->kind != ND_IDENT) {
                 diag_error(e->file, e->line, e->col, "spawn must be followed by a call to a function, e.g. spawn worker(c)");
                 check_expr(m, call, sc, ctx);
@@ -1258,21 +1260,41 @@ static void check_fn_body(Mod *m, Symbol *fn) {
     check_block_narrowed(m, fn->fn_node->a, fn_scope, &ctx, NULL); /* also applies `if x == null { return }` guards */
 }
 
+static bool dir_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* "std/io" (canonical) or "std.io" (older spelling) -> "std.io"; else NULL */
+static char *std_import_dotted(const char *spec) {
+    if (strncmp(spec, "std/", 4) != 0 && strncmp(spec, "std.", 4) != 0) return NULL;
+    if (strchr(spec + 4, '/') || !spec[4]) return NULL;
+    char *d = xstrdup(spec);
+    d[3] = '.';
+    return d;
+}
+
 static void handle_top_level_import(Mod *m, Node *let_node) {
     Node *imp = let_node->a;
     Symbol *mod;
     if (imp->kind == ND_IMPORT) {
+        char *std_dotted = std_import_dotted(imp->str);
         if (strcmp(imp->str, "std") == 0) {
-            diag_error(imp->file, imp->line, imp->col, "@import(\"std\") (bulk import) has been removed; import individual modules like @import(\"std.io\") instead");
+            diag_error(imp->file, imp->line, imp->col, "@import(\"std\") (bulk import) has been removed; import individual modules like @import(\"std/io\") instead");
             mod = sym_new(SYM_MODULE, let_node->str);
             mod->module_scope = scope_new(NULL);
-        } else if (strncmp(imp->str, "std.", 4) == 0) {
-            mod = builtins_lookup_std_module(imp->str);
+        } else if (std_dotted) {
+            mod = builtins_lookup_std_module(std_dotted);
             if (!mod) {
                 diag_error(imp->file, imp->line, imp->col, "unknown standard library module '%s'", imp->str);
                 mod = sym_new(SYM_MODULE, let_node->str);
                 mod->module_scope = scope_new(NULL);
             } else {
+                /* inside a project the module is the one in expansion/std/<module>/ */
+                char project_dir[300];
+                snprintf(project_dir, sizeof(project_dir), "expansion/std/%s", std_dotted + 4);
+                if (dir_exists("expansion") && !dir_exists(project_dir))
+                    diag_error(imp->file, imp->line, imp->col, "module '%s' is missing from this project (expansion/std/%s); run `x std install` to restore it", imp->str, std_dotted + 4);
                 bool already = false;
                 for (size_t i = 0; i < m->out->used_std_modules.len; i++)
                     if (strcmp((char *)m->out->used_std_modules.items[i], mod->std_module_name) == 0) already = true;
@@ -1286,9 +1308,13 @@ static void handle_top_level_import(Mod *m, Node *let_node) {
              * isolated namespace in this draft (a name declared in any
              * loaded file is reachable both unqualified and via any
              * alias) - documented as a v0 simplification in the README. */
+            size_t sl = strlen(imp->str);
+            if (!(sl > 2 && imp->str[sl - 2] == '.' && imp->str[sl - 1] == 'x'))
+                diag_error(imp->file, imp->line, imp->col, "unknown module '%s': standard modules look like \"std/io\", local files end in .x", imp->str);
             mod = sym_new(SYM_MODULE, let_node->str);
             mod->module_scope = m->global;
         }
+        free(std_dotted);
     } else { /* ND_CIMPORT */
         mod = sym_new(SYM_MODULE, let_node->str);
         mod->module_scope = scope_new(NULL);

@@ -1,5 +1,5 @@
-const t = @import("std.test")
-const arr = @import("std.array")
+const t = @import("std/test")
+const arr = @import("std/array")
 
 fn identity<T>(x: T) T {
   return x

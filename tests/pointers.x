@@ -1,5 +1,5 @@
-const io = @import("std.io")
-const t = @import("std.test")
+const io = @import("std/io")
+const t = @import("std/test")
 
 fn swap(a: *int, b: *int) {
   let tmp = *a

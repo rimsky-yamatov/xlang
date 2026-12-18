@@ -1,7 +1,7 @@
-const io = @import("std.io")
-const str = @import("std.string")
-const arr = @import("std.array")
-const std_map = @import("std.map")
+const io = @import("std/io")
+const str = @import("std/string")
+const arr = @import("std/array")
+const std_map = @import("std/map")
 
 enum Color {
   Red, Green, Blue

@@ -1,5 +1,5 @@
-const io = @import("std.io")
-const mem = @import("std.mem")
+const io = @import("std/io")
+const mem = @import("std/mem")
 
 fn main() {
   let x = 10

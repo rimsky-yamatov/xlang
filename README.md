@@ -89,7 +89,7 @@ edit them) and fall back to the toolchain's copy otherwise. `x std install` refr
   - `x!` unwraps, aborting at run time if it is null; `x ?? fallback` supplies a default.
   Narrowing works on variables and parameters (not fields), and assigning to a narrowed
   variable inside the narrowed region is rejected. `?string` and `?int` are not supported yet.
-- **Concurrency** (`const sync = @import("std.sync")`):
+- **Concurrency** (`const sync = @import("std/sync")`):
   - `let h = spawn worker(a, b)` runs a plain function on a new OS thread and yields an
     int thread id; `sync::join(h)` waits for it.
   - `chan<T>`: `sync::chan(capacity)`, `sync::send(c, v)`, `sync::recv(c)`,
@@ -103,7 +103,22 @@ edit them) and fall back to the toolchain's copy otherwise. `x std install` refr
 - Struct values are heap references (`X_Foo*` in C). Every struct begins with a hidden
   type-info pointer used for interface dispatch.
 - `x test` builds and runs every `tests/*.x`; a test passes when it exits with status 0.
-  `std.test` provides `assert`, `eq_int`, `eq_str`.
+  `std/test` provides `assert`, `eq_int`, `eq_str`.
+
+## Imports
+
+```
+const io = @import("std/io")      // standard module: the project's expansion/std/io/
+const util = @import("util.x")    // a local X file (path relative to the importing file)
+const c = @c("math.h")            // a C header
+```
+
+`std/<module>` is a path, not a member access: it names `expansion/std/<module>/` in the
+project. Inside a project that directory must exist (`x std install` restores it); outside
+a project (a single file, or this repository's `tests/`) the toolchain's copy is used.
+The older spelling `std.io` is still accepted. The imported alias is then used with `::`
+(`io::println`), the same operator used for enum variants (`Level::High`); `.` is only for
+fields and methods.
 
 ## Standard library
 

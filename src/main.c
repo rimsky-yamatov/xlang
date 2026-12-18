@@ -216,7 +216,7 @@ static int cmd_init(const char *name) {
     snprintf(buf, sizeof(buf), "%s%s.gitignore", name, X_PATH_SEP);
     write_file_or_die(buf, "/build/\n");
     snprintf(buf, sizeof(buf), "%s%ssrc%smain.x", name, X_PATH_SEP, X_PATH_SEP);
-    write_file_or_die(buf, "const io = @import(\"std.io\")\n\nfn main() {\n  io::println(\"Hello, World!\")\n}\n");
+    write_file_or_die(buf, "const io = @import(\"std/io\")\n\nfn main() {\n  io::println(\"Hello, World!\")\n}\n");
     snprintf(buf, sizeof(buf), "%s%sx.toml", name, X_PATH_SEP);
     char toml[256];
     /* `x new /tmp/app` names the project "app", not the whole path */
@@ -451,8 +451,8 @@ static int cmd_list(void) {
 static void print_std_module_to(FILE *out, const char *short_name) {
     char dotted[64]; snprintf(dotted, sizeof(dotted), "std.%s", short_name);
     Symbol *m = builtins_lookup_std_module(dotted);
-    if (!m || !m->module_scope) { fprintf(out, "std.%s\n", short_name); return; }
-    fprintf(out, "std.%s\n", short_name);
+    if (!m || !m->module_scope) { fprintf(out, "std/%s\n", short_name); return; }
+    fprintf(out, "std/%s\n", short_name);
     int n = 0;
     for (size_t i = 0; i < m->module_scope->symbols.len; i++) {
         Symbol *f = m->module_scope->symbols.items[i];
@@ -487,7 +487,7 @@ static int cmd_std(const char *module) {
         return 0;
     }
     if (module) {
-        const char *name = strncmp(module, "std.", 4) == 0 ? module + 4 : module;
+        const char *name = (strncmp(module, "std.", 4) == 0 || strncmp(module, "std/", 4) == 0) ? module + 4 : module;
         for (int i = 0; BUILTIN_STD_MODULE_NAMES[i]; i++)
             if (strcmp(BUILTIN_STD_MODULE_NAMES[i], name) == 0) { print_std_module(name); return 0; }
         fprintf(stderr, "x: unknown standard module '%s'\n", module);
@@ -534,7 +534,7 @@ static int cmd_repl(void) {
     printf("x repl (%s) - type X statements/declarations, Ctrl+D to exit\n", X_VERSION);
     StrBuf top; sb_init(&top);       /* accumulated struct/fn/etc declarations */
     StrBuf body; sb_init(&body);     /* accumulated statements inside an implicit main() */
-    sb_append(&top, "const io = @import(\"std.io\")\n");
+    sb_append(&top, "const io = @import(\"std/io\")\n");
 
     char line[4096];
     mkdir_p("build/repl");

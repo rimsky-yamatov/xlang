@@ -1,6 +1,6 @@
-const io = @import("std.io")
-const std_array = @import("std.array")
-const std_map = @import("std.map")
+const io = @import("std/io")
+const std_array = @import("std/array")
+const std_map = @import("std/map")
 
 fn main() {
   const numbers = [1, 2, 3]

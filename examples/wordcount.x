@@ -1,6 +1,6 @@
-const io = @import("std.io")
-const str = @import("std.string")
-const map = @import("std.map")
+const io = @import("std/io")
+const str = @import("std/string")
+const map = @import("std/map")
 
 fn main() {
   let text = "the quick brown fox jumps over the lazy dog the end"

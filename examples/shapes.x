@@ -1,5 +1,5 @@
-const io = @import("std.io")
-const str = @import("std.string")
+const io = @import("std/io")
+const str = @import("std/string")
 
 interface Shape {
   fn area() int

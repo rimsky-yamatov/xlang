@@ -1,4 +1,4 @@
-const t = @import("std.test")
+const t = @import("std/test")
 
 interface Shape {
   fn area() int

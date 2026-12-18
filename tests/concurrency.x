@@ -1,5 +1,5 @@
-const t = @import("std.test")
-const sync = @import("std.sync")
+const t = @import("std/test")
+const sync = @import("std/sync")
 
 struct Shared {
   n: int
