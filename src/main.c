@@ -219,7 +219,10 @@ static int cmd_init(const char *name) {
     write_file_or_die(buf, "const io = @import(\"std.io\")\n\nfn main() {\n  io::println(\"Hello, World!\")\n}\n");
     snprintf(buf, sizeof(buf), "%s%sx.toml", name, X_PATH_SEP);
     char toml[256];
-    snprintf(toml, sizeof(toml), "name = \"%s\"\nversion = \"0.1.0\"\n", name);
+    /* `x new /tmp/app` names the project "app", not the whole path */
+    const char *proj_name = name;
+    for (const char *c = name; *c; c++) if ((*c == '/' || *c == '\\') && c[1]) proj_name = c + 1;
+    snprintf(toml, sizeof(toml), "name = \"%s\"\nversion = \"0.1.0\"\n", proj_name);
     write_file_or_die(buf, toml);
     printf("Created new X project '%s'\n", name);
     printf("  expansion/std/ now holds the standard library (%d modules); `x std` lists their signatures\n", nstd);
