@@ -487,7 +487,7 @@ static int cmd_std(const char *module) {
         return 0;
     }
     if (module) {
-        const char *name = (strncmp(module, "std.", 4) == 0 || strncmp(module, "std/", 4) == 0) ? module + 4 : module;
+        const char *name = strncmp(module, "std/", 4) == 0 ? module + 4 : module;
         for (int i = 0; BUILTIN_STD_MODULE_NAMES[i]; i++)
             if (strcmp(BUILTIN_STD_MODULE_NAMES[i], name) == 0) { print_std_module(name); return 0; }
         fprintf(stderr, "x: unknown standard module '%s'\n", module);

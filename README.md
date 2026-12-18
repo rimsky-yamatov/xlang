@@ -116,7 +116,7 @@ const c = @c("math.h")            // a C header
 `std/<module>` is a path, not a member access: it names `expansion/std/<module>/` in the
 project. Inside a project that directory must exist (`x std install` restores it); outside
 a project (a single file, or this repository's `tests/`) the toolchain's copy is used.
-The older spelling `std.io` is still accepted. The imported alias is then used with `::`
+The older spelling `std.io` is no longer accepted. The imported alias is then used with `::`
 (`io::println`), the same operator used for enum variants (`Level::High`); `.` is only for
 fields and methods.
 

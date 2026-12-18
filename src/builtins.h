@@ -1,5 +1,5 @@
 /* builtins.h - registers the compile-time signatures of the X standard
- * library (everything reachable via @import("std.*")) so sema.c can type
+ * library (everything reachable via @import("std/<module>")) so sema.c can type
  * check calls into it. The actual C implementations live under runtime/.
  *
  * std.array, std.map, and (for println/print/eprintln) std.io are

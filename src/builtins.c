@@ -106,7 +106,7 @@ static Symbol *build_string(void) {
 
 /* array / map / io(println family) / mem::free are generic and handled
  * as special cases in sema.c and codegen.c; we still register the module
- * (with an empty or partial scope) so `@import("std.array")` etc. binds
+ * (with an empty or partial scope) so `@import("std/array")` etc. binds
  * to *something* and unknown-member diagnostics still work for typos. */
 static Symbol *build_array(void) {
     Symbol *m = module_new("array");

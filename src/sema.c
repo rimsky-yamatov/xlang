@@ -1265,9 +1265,9 @@ static bool dir_exists(const char *path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-/* "std/io" (canonical) or "std.io" (older spelling) -> "std.io"; else NULL */
+/* "std/io" -> "std.io" (the internal registry name); anything else -> NULL */
 static char *std_import_dotted(const char *spec) {
-    if (strncmp(spec, "std/", 4) != 0 && strncmp(spec, "std.", 4) != 0) return NULL;
+    if (strncmp(spec, "std/", 4) != 0) return NULL;
     if (strchr(spec + 4, '/') || !spec[4]) return NULL;
     char *d = xstrdup(spec);
     d[3] = '.';
@@ -1309,7 +1309,9 @@ static void handle_top_level_import(Mod *m, Node *let_node) {
              * loaded file is reachable both unqualified and via any
              * alias) - documented as a v0 simplification in the README. */
             size_t sl = strlen(imp->str);
-            if (!(sl > 2 && imp->str[sl - 2] == '.' && imp->str[sl - 1] == 'x'))
+            if (strncmp(imp->str, "std.", 4) == 0)
+                diag_error(imp->file, imp->line, imp->col, "'%s' is no longer supported: write @import(\"std/%s\")", imp->str, imp->str + 4);
+            else if (!(sl > 2 && imp->str[sl - 2] == '.' && imp->str[sl - 1] == 'x'))
                 diag_error(imp->file, imp->line, imp->col, "unknown module '%s': standard modules look like \"std/io\", local files end in .x", imp->str);
             mod = sym_new(SYM_MODULE, let_node->str);
             mod->module_scope = m->global;
