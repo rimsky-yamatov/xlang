@@ -61,6 +61,9 @@ typedef struct {
 /* aborts the process with a message on allocation failure, same
  * fail-loudly philosophy as the compiler itself. */
 void *xrt_alloc(size_t n);
+
+/* channel handle (std.sync) */
+typedef struct x_chan x_chan;
 /* x! on a null value */
 void xrt_null_panic(const char *file, int line);
 

@@ -31,6 +31,7 @@ typedef enum {
     ND_FOR_COND,       /* a=cond b=body                                            */
     ND_FOR_IN,         /* str=loopvar a=iterable b=body                            */
     ND_RETURN,         /* a=expr (nullable)                                        */
+    ND_SPAWN,          /* a=call expression: run it on a new thread (yields an int id) */
     ND_BREAK,          /* (no payload)                                             */
     ND_CONTINUE,       /* (no payload)                                             */
 

@@ -16,6 +16,9 @@ typedef struct {
  * submodule into toolchain/tcc). $X_TCC overrides it. */
 TccInfo tcc_locate(void);
 
+/* The runtime C file behind a std module (e.g. "io" -> "std_io.c"), or NULL. */
+const char *std_module_c_file(const char *mod);
+
 /* Compiles `c_file` into `output_binary`, linking the X runtime sources
  * plus any extra system libraries implied by `used_std_modules` (e.g.
  * "http" -> -lcurl). `runtime_dir` must contain xruntime.h and the other

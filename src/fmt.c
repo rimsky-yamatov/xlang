@@ -17,6 +17,7 @@ static void fmt_type(StrBuf *out, Node *t) {
     if (!t) return;
     switch (t->tek) {
         case TY_POINTER: sb_append_char(out, '*'); fmt_type(out, t->a); break;
+        case TY_NULLABLE: sb_append_char(out, '?'); fmt_type(out, t->a); break;
         case TY_GENERIC:
             sb_append(out, t->str); sb_append_char(out, '<');
             for (size_t i = 0; i < t->list.len; i++) { if (i) sb_append(out, ", "); fmt_type(out, t->list.items[i]); }
@@ -70,8 +71,13 @@ static void fmt_expr(StrBuf *out, Node *e) {
             fmt_expr_paren_if_needed(out, e->b);
             break;
         case ND_UNARY:
+            if (strcmp(e->str, "unwrap") == 0) { fmt_expr_paren_if_needed(out, e->a); sb_append_char(out, '!'); break; }
             sb_append(out, e->str);
             fmt_expr_paren_if_needed(out, e->a);
+            break;
+        case ND_SPAWN:
+            sb_append(out, "spawn ");
+            fmt_expr(out, e->a);
             break;
         case ND_CALL:
             fmt_expr(out, e->a);

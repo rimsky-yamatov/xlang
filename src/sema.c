@@ -132,6 +132,13 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
                 }
                 return type_array(type_expr_to_type(m, te->list.items[0], self_name));
             }
+            if (strcmp(te->str, "chan") == 0) {
+                if (te->list.len != 1) {
+                    diag_error(te->file, te->line, te->col, "chan<T> takes exactly one type argument");
+                    return type_chan(type_fresh_var());
+                }
+                return type_chan(type_expr_to_type(m, te->list.items[0], self_name));
+            }
             if (strcmp(te->str, "map") == 0) {
                 if (te->list.len != 2) {
                     diag_error(te->file, te->line, te->col, "map<K,V> takes exactly two type arguments");
@@ -423,6 +430,9 @@ static bool is_generic_module_call(Symbol *mod_sym, const char *member) {
     if (!mod_sym || !mod_sym->std_module_name) return false;
     const char *mn = mod_sym->std_module_name;
     if (strcmp(mn, "array") == 0) return true;
+    if (strcmp(mn, "sync") == 0)
+        return strcmp(member, "chan") == 0 || strcmp(member, "send") == 0 || strcmp(member, "recv") == 0 ||
+               strcmp(member, "close") == 0 || strcmp(member, "drained") == 0;
     if (strcmp(mn, "map") == 0) return true;
     if (strcmp(mn, "io") == 0) return strcmp(member, "println") == 0 || strcmp(member, "print") == 0 || strcmp(member, "eprintln") == 0;
     if (strcmp(mn, "mem") == 0) return strcmp(member, "free") == 0;
@@ -432,6 +442,30 @@ static bool is_generic_module_call(Symbol *mod_sym, const char *member) {
 static Type *check_generic_call(Mod *m, Node *call, Symbol *mod_sym, const char *member, Scope *sc, CheckCtx *ctx) {
     const char *mn = mod_sym->std_module_name;
     PtrVec *args = &call->list;
+
+    if (strcmp(mn, "sync") == 0) {
+        if (strcmp(member, "chan") == 0) {
+            if (args->len != 1) diag_error(call->file, call->line, call->col, "sync::chan(capacity) takes 1 argument");
+            else { Type *ct = check_expr(m, args->items[0], sc, ctx); if (!type_is_integer(type_force_default(ct))) diag_error(call->file, call->line, call->col, "channel capacity must be an integer, found %s", type_display(ct)); }
+            return type_chan(type_fresh_var());
+        }
+        if (args->len == 0) { diag_error(call->file, call->line, call->col, "std.sync::%s requires a channel argument", member); return type_prim(T_UNKNOWN); }
+        Type *ch_t = type_resolve(check_expr(m, args->items[0], sc, ctx));
+        if (ch_t->tag != T_CHAN) {
+            diag_error(call->file, call->line, call->col, "std.sync::%s expects a chan<T>, found %s", member, type_display(ch_t));
+            for (size_t i = 1; i < args->len; i++) check_expr(m, args->items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
+        if (strcmp(member, "send") == 0) {
+            if (args->len != 2) diag_error(call->file, call->line, call->col, "sync::send(chan, value) takes 2 arguments");
+            else { Type *vt = check_expr(m, args->items[1], sc, ctx); if (!type_unify(ch_t->elem, vt)) diag_error(call->file, call->line, call->col, "cannot send %s on %s", type_display(vt), type_display(ch_t)); }
+            return type_prim(T_VOID);
+        }
+        if (args->len != 1) diag_error(call->file, call->line, call->col, "sync::%s(chan) takes 1 argument", member);
+        if (strcmp(member, "recv") == 0) return ch_t->elem;
+        if (strcmp(member, "drained") == 0) return type_prim(T_BOOL);
+        return type_prim(T_VOID); /* close */
+    }
 
     if (strcmp(mn, "array") == 0) {
         if (strcmp(member, "new") == 0) {
@@ -550,7 +584,9 @@ static void tp_bind(Node *te, Type *at, PtrVec *names, Type **binds) {
     if (te->tek == TY_POINTER) { if (at->tag == T_POINTER) tp_bind(te->a, at->elem, names, binds); return; }
     if (te->tek == TY_NULLABLE) { tp_bind(te->a, at->tag == T_NULLABLE ? at->elem : at, names, binds); return; }
     if (te->tek == TY_GENERIC) {
-        if (strcmp(te->str, "array") == 0 && at->tag == T_ARRAY && te->list.len == 1)
+        if (strcmp(te->str, "chan") == 0 && at->tag == T_CHAN && te->list.len == 1)
+            tp_bind(te->list.items[0], at->elem, names, binds);
+        else if (strcmp(te->str, "array") == 0 && at->tag == T_ARRAY && te->list.len == 1)
             tp_bind(te->list.items[0], at->elem, names, binds);
         else if (strcmp(te->str, "map") == 0 && at->tag == T_MAP && te->list.len == 2) {
             tp_bind(te->list.items[0], at->key, names, binds);
@@ -982,6 +1018,29 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
 
         case ND_BINARY: result = check_binary(m, e, sc, ctx); break;
         case ND_UNARY: result = check_unary(m, e, sc, ctx); break;
+        case ND_SPAWN: {
+            Node *call = e->a;
+            result = type_prim(T_INT); /* the thread id, for sync::join */
+            bool have_sync = false;
+            for (size_t i = 0; i < m->global->symbols.len; i++) {
+                Symbol *g = m->global->symbols.items[i];
+                if (g->kind == SYM_MODULE && g->std_module_name && strcmp(g->std_module_name, "sync") == 0) have_sync = true;
+            }
+            if (!have_sync) diag_error(e->file, e->line, e->col, "spawn needs the sync module: const sync = @import(\"std.sync\")");
+            if (call->kind != ND_CALL || call->a->kind != ND_IDENT) {
+                diag_error(e->file, e->line, e->col, "spawn must be followed by a call to a function, e.g. spawn worker(c)");
+                check_expr(m, call, sc, ctx);
+                break;
+            }
+            check_expr(m, call, sc, ctx);
+            Symbol *fs = (Symbol *)call->sema_ref;
+            if (call->bval || !fs || fs->kind != SYM_FN || fs->is_method) {
+                diag_error(e->file, e->line, e->col, "spawn can only start a plain function (not a method or a struct constructor)");
+                break;
+            }
+            if (!e->bval) { e->bval = true; pv_push(&m->out->spawns, e); }
+            break;
+        }
         case ND_CALL: ctx->call_expect = expected; result = check_call(m, e, sc, ctx); break;
 
         case ND_INDEX: {
@@ -1249,6 +1308,7 @@ SemaResult sema_analyze(Node *program) {
     SemaResult out;
     pv_init(&out.structs);
     pv_init(&out.interfaces);
+    pv_init(&out.spawns);
     pv_init(&out.functions);
     pv_init(&out.enums);
     pv_init(&out.globals);

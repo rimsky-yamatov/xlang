@@ -63,6 +63,7 @@ static char *c_type(Type *t) {
         case T_STRUCT: { char *nm = mangle_struct(t->name); StrBuf sb; sb_init(&sb); sb_append(&sb, nm); sb_append_char(&sb, '*'); free(nm); return sb_take(&sb); }
         case T_INTERFACE: return xstrdup("void*");
         case T_NULLABLE: return c_type(t->elem);
+        case T_CHAN: return xstrdup("x_chan*");
         case T_ENUM: return mangle_enum(t->name);
         case T_NULL: return xstrdup("void*");
         case T_SELF: return xstrdup("void*");
@@ -82,7 +83,7 @@ static char *default_value_expr(Type *t) {
         case T_BOOL: return xstrdup("false");
         case T_STRING: return xstrdup("(x_string){0}");
         case T_ERROR_T: return xstrdup("(x_error){0}");
-        case T_POINTER: case T_ARRAY: case T_MAP: case T_STRUCT: case T_INTERFACE: case T_NULLABLE: case T_NULL: case T_SELF:
+        case T_POINTER: case T_ARRAY: case T_MAP: case T_STRUCT: case T_INTERFACE: case T_NULLABLE: case T_CHAN: case T_NULL: case T_SELF:
             return xstrdup("NULL");
         case T_FLOAT: case T_FLOAT32: case T_FLOAT64:
             return xstrdup("0.0");
@@ -219,6 +220,41 @@ static char *gen_generic_array_call(Node *call, const char *member) {
     return sb_take(&sb);
 }
 
+static bool is_sync_generic(const char *member) {
+    return strcmp(member, "chan") == 0 || strcmp(member, "send") == 0 || strcmp(member, "recv") == 0 ||
+           strcmp(member, "close") == 0 || strcmp(member, "drained") == 0;
+}
+
+static char *gen_generic_sync_call(Node *call, const char *member) {
+    PtrVec *args = &call->list;
+    StrBuf sb; sb_init(&sb);
+    if (strcmp(member, "chan") == 0) {
+        char *cap = gen_expr(args->items[0]);
+        sb_appendf(&sb, "xstd_sync_chan(%s)", cap);
+        free(cap);
+        return sb_take(&sb);
+    }
+    char *ch = gen_expr(args->items[0]);
+    Type *ct = type_resolve(((Node *)args->items[0])->sema_type);
+    ElemKind ek = elem_kind(ct->elem);
+    const char *suf = ek == EK_INT ? "i" : ek == EK_FLOAT ? "f" : "p";
+    if (strcmp(member, "send") == 0) {
+        char *val = ek == EK_PTR ? box_ptr_arg(args->items[1]) : gen_expr(args->items[1]);
+        sb_appendf(&sb, "xstd_sync_send_%s(%s, %s)", suf, ch, val);
+        free(val);
+    } else if (strcmp(member, "recv") == 0) {
+        char raw[512]; snprintf(raw, sizeof(raw), "xstd_sync_recv_%s(%s)", suf, ch);
+        if (ek == EK_PTR) { char *u = unbox_ptr_result(raw, ct->elem); sb_append(&sb, u); free(u); }
+        else sb_append(&sb, raw);
+    } else if (strcmp(member, "close") == 0) {
+        sb_appendf(&sb, "xstd_sync_close(%s)", ch);
+    } else {
+        sb_appendf(&sb, "xstd_sync_drained(%s)", ch);
+    }
+    free(ch);
+    return sb_take(&sb);
+}
+
 static char *gen_generic_map_call(Node *call, const char *member) {
     PtrVec *args = &call->list;
     StrBuf sb; sb_init(&sb);
@@ -293,6 +329,7 @@ static char *gen_ns_call(Node *call) {
 
     const char *mn = mod->std_module_name;
     if (mn && strcmp(mn, "array") == 0) { char *r = gen_generic_array_call(call, callee->str); sb_append(&sb, r); free(r); return sb_take(&sb); }
+    if (mn && strcmp(mn, "sync") == 0 && is_sync_generic(callee->str)) { char *r = gen_generic_sync_call(call, callee->str); sb_append(&sb, r); free(r); return sb_take(&sb); }
     if (mn && strcmp(mn, "map") == 0) { char *r = gen_generic_map_call(call, callee->str); sb_append(&sb, r); free(r); return sb_take(&sb); }
     if (mn && strcmp(mn, "io") == 0 && (strcmp(callee->str, "println") == 0 || strcmp(callee->str, "print") == 0 || strcmp(callee->str, "eprintln") == 0)) {
         char *r = gen_io_call(call, callee->str); sb_append(&sb, r); free(r); return sb_take(&sb);
@@ -434,6 +471,21 @@ static char *gen_expr(Node *e) {
             break;
         }
 
+        case ND_SPAWN: {
+            /* args are evaluated here, on the spawning thread; the trampoline
+             * generated for this node unpacks them on the new thread */
+            Node *call = e->a;
+            char *tmp = fresh_tmp("sp");
+            sb_appendf(&sb, "({ xspawn%d_args *%s = xrt_alloc(sizeof(xspawn%d_args)); ", (int)e->ival, tmp, (int)e->ival);
+            for (size_t i = 0; i < call->list.len; i++) {
+                char *a = gen_expr(call->list.items[i]);
+                sb_appendf(&sb, "%s->a%zu = %s; ", tmp, i, a);
+                free(a);
+            }
+            sb_appendf(&sb, "xrt_thread_spawn(xspawn%d_run, %s); })", (int)e->ival, tmp);
+            free(tmp);
+            break;
+        }
         case ND_CALL: {
             Node *callee = e->a;
             if (e->bval) { char *s = gen_struct_construct(e); sb_append(&sb, s); free(s); break; }
@@ -843,6 +895,27 @@ char *codegen_generate(SemaResult *sema) {
         sb_appendf(&out, "static const x_ifacemap %s_ifaces[] = { %s{0, 0} };\n", sname, maps.data);
         sb_appendf(&out, "const x_typeinfo %s_typeinfo = { \"%s\", %s_ifaces };\n\n", sname, si->name, sname);
         sb_free(&maps); free(sname);
+    }
+
+    /* thread trampolines for `spawn f(args)` */
+    for (size_t i = 0; i < sema->spawns.len; i++) {
+        Node *sp = sema->spawns.items[i];
+        sp->ival = (long long)i;
+        Node *call = sp->a;
+        Symbol *fs = (Symbol *)call->sema_ref;
+        char *fname = mangle_fn(call->a->str);
+        sb_appendf(&out, "typedef struct {\n");
+        for (size_t k = 0; k < call->list.len; k++) {
+            Type *pt = k < fs->param_types.len ? type_force_default(fs->param_types.items[k]) : type_prim(T_INT);
+            char *ct = c_type(pt);
+            sb_appendf(&out, "    %s a%zu;\n", ct, k);
+            free(ct);
+        }
+        sb_appendf(&out, "    int unused_;\n} xspawn%zu_args;\n", i);
+        sb_appendf(&out, "static void xspawn%zu_run(void *p_) {\n    xspawn%zu_args a = *(xspawn%zu_args *)p_;\n    free(p_);\n    (void)%s(", i, i, i, fname);
+        for (size_t k = 0; k < call->list.len; k++) sb_appendf(&out, "%sa.a%zu", k ? ", " : "", k);
+        sb_append(&out, ");\n}\n\n");
+        free(fname);
     }
 
     /* globals */

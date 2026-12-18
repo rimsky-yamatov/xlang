@@ -168,16 +168,51 @@ static char *do_build(const char *entry, bool release_mode, bool quiet) {
 
 /* ---------------- commands ---------------- */
 
+#include "builtins.h"
+static void print_std_module_to(FILE *out, const char *short_name);
+
+/* Copies the standard library into <root>/expansion/std/<module>/: the runtime
+ * C source and header behind each module plus api.txt (its signatures).
+ * Builds prefer these project-local copies, so they can be read and edited. */
+static int install_std(const char *root) {
+    type_system_init();
+    char *rt = x_runtime_dir();
+    int count = 0;
+    for (int i = 0; BUILTIN_STD_MODULE_NAMES[i]; i++) {
+        const char *mod = BUILTIN_STD_MODULE_NAMES[i];
+        char dir[1024];
+        snprintf(dir, sizeof(dir), "%s%sexpansion%sstd%s%s", root, X_PATH_SEP, X_PATH_SEP, X_PATH_SEP, mod);
+        mkdir_p(dir);
+        const char *cfile = std_module_c_file(mod);
+        char hdr[64]; snprintf(hdr, sizeof(hdr), "std_%s.h", mod);
+        const char *files[2] = { cfile, hdr };
+        for (int k = 0; k < 2; k++) {
+            if (!files[k]) continue;
+            char src[1200]; snprintf(src, sizeof(src), "%s%s%s", rt, X_PATH_SEP, files[k]);
+            if (!file_exists(src)) continue;
+            char dst[1300]; snprintf(dst, sizeof(dst), "%s%s%s", dir, X_PATH_SEP, files[k]);
+            char *content = read_file_or_die(src);
+            write_file_or_die(dst, content);
+            free(content);
+        }
+        char api[1300]; snprintf(api, sizeof(api), "%s%sapi.txt", dir, X_PATH_SEP);
+        FILE *f = fopen(api, "wb");
+        if (f) { print_std_module_to(f, mod); fclose(f); }
+        count++;
+    }
+    free(rt);
+    return count;
+}
+
 static int cmd_init(const char *name) {
     if (file_exists(name)) { fprintf(stderr, "x: '%s' already exists\n", name); return 1; }
     char buf[1024];
     snprintf(buf, sizeof(buf), "%s", name); mkdir_p(buf);
     snprintf(buf, sizeof(buf), "%s%ssrc", name, X_PATH_SEP); mkdir_p(buf);
-    snprintf(buf, sizeof(buf), "%s%sproject%sexpansion", name, X_PATH_SEP, X_PATH_SEP); mkdir_p(buf);
-    /* The standard library is part of the toolchain (runtime/), not of each
-     * project: `x std` lists it. Only third-party extensions live here. */
-    snprintf(buf, sizeof(buf), "%s%sproject%sexpansion%s.gitkeep", name, X_PATH_SEP, X_PATH_SEP, X_PATH_SEP);
-    write_file_or_die(buf, "");
+    /* expansion/ holds the standard library (expansion/std/<module>/) and any
+     * third-party extensions fetched with `x get`. */
+    snprintf(buf, sizeof(buf), "%s%sexpansion", name, X_PATH_SEP); mkdir_p(buf);
+    int nstd = install_std(name);
     snprintf(buf, sizeof(buf), "%s%s.gitignore", name, X_PATH_SEP);
     write_file_or_die(buf, "/build/\n");
     snprintf(buf, sizeof(buf), "%s%ssrc%smain.x", name, X_PATH_SEP, X_PATH_SEP);
@@ -187,7 +222,7 @@ static int cmd_init(const char *name) {
     snprintf(toml, sizeof(toml), "name = \"%s\"\nversion = \"0.1.0\"\n", name);
     write_file_or_die(buf, toml);
     printf("Created new X project '%s'\n", name);
-    printf("  (standard library ships with the toolchain: run `x std` to list it)\n");
+    printf("  expansion/std/ now holds the standard library (%d modules); `x std` lists their signatures\n", nstd);
     printf("  cd %s && x run\n", name);
     return 0;
 }
@@ -363,11 +398,11 @@ static int cmd_test(void) {
 }
 
 static int cmd_get(const char *url) {
-    mkdir_p("project/expansion");
+    mkdir_p("expansion");
     const char *slash = strrchr(url, '/');
     const char *name = slash ? slash + 1 : url;
     char dest[512];
-    snprintf(dest, sizeof(dest), "project/expansion/%s", name);
+    snprintf(dest, sizeof(dest), "expansion/%s", name);
     StrBuf cmd; sb_init(&cmd);
     sb_appendf(&cmd, "git clone --depth 1 \"%s\" \"%s\"", url, dest);
     int rc = system(cmd.data);
@@ -379,7 +414,7 @@ static int cmd_get(const char *url) {
 
 static int cmd_remove(const char *name) {
     char dest[512];
-    snprintf(dest, sizeof(dest), "project/expansion/%s", name);
+    snprintf(dest, sizeof(dest), "expansion/%s", name);
     if (!file_exists(dest)) { fprintf(stderr, "x: no extension named '%s'\n", name); return 1; }
     StrBuf cmd; sb_init(&cmd);
 #if defined(_WIN32)
@@ -394,12 +429,12 @@ static int cmd_remove(const char *name) {
 }
 
 static int cmd_list(void) {
-    if (!is_dir("project/expansion")) { printf("(no extensions)\n"); return 0; }
+    if (!is_dir("expansion")) { printf("(no extensions)\n"); return 0; }
     StrBuf cmd; sb_init(&cmd);
 #if defined(_WIN32)
-    sb_append(&cmd, "dir /b project\\expansion");
+    sb_append(&cmd, "dir /b expansion");
 #else
-    sb_append(&cmd, "ls project/expansion");
+    sb_append(&cmd, "ls expansion");
 #endif
     if (system(cmd.data) < 0) { fprintf(stderr, "x: failed to list extensions\n"); }
     sb_free(&cmd);
@@ -410,11 +445,11 @@ static int cmd_list(void) {
 /* ---------------- x std ---------------- */
 #include "builtins.h"
 
-static void print_std_module(const char *short_name) {
+static void print_std_module_to(FILE *out, const char *short_name) {
     char dotted[64]; snprintf(dotted, sizeof(dotted), "std.%s", short_name);
     Symbol *m = builtins_lookup_std_module(dotted);
-    if (!m || !m->module_scope) { printf("std.%s\n", short_name); return; }
-    printf("std.%s\n", short_name);
+    if (!m || !m->module_scope) { fprintf(out, "std.%s\n", short_name); return; }
+    fprintf(out, "std.%s\n", short_name);
     int n = 0;
     for (size_t i = 0; i < m->module_scope->symbols.len; i++) {
         Symbol *f = m->module_scope->symbols.items[i];
@@ -427,15 +462,27 @@ static void print_std_module(const char *short_name) {
         }
         sb_append(&sb, ")");
         if (f->ret_type) sb_appendf(&sb, " %s", type_display(f->ret_type));
-        printf("%s\n", sb.data);
+        fprintf(out, "%s\n", sb.data);
         sb_free(&sb);
         n++;
     }
-    if (n == 0) printf("  (generic module: signatures depend on the element type, e.g. push/get/set/len)\n");
+    if (n == 0) fprintf(out, "  (generic module: signatures depend on the element type, e.g. push/get/set/len)\n");
+    if (strcmp(short_name, "sync") == 0) {
+        fprintf(out, "  sync::chan(int) chan<T>\n  sync::send(chan<T>, T) void\n  sync::recv(chan<T>) T\n"
+               "  sync::close(chan<T>) void\n  sync::drained(chan<T>) bool\n  (and the statement `spawn f(args)`, which yields an int thread id)\n");
+    }
 }
+static void print_std_module(const char *short_name) { print_std_module_to(stdout, short_name); }
+
 
 static int cmd_std(const char *module) {
     type_system_init();
+    if (module && strcmp(module, "install") == 0) {
+        /* refresh expansion/std in the current project (e.g. one made by an older x) */
+        int n = install_std(".");
+        printf("x: installed %d standard library modules into expansion/std/\n", n);
+        return 0;
+    }
     if (module) {
         const char *name = strncmp(module, "std.", 4) == 0 ? module + 4 : module;
         for (int i = 0; BUILTIN_STD_MODULE_NAMES[i]; i++)
@@ -453,7 +500,8 @@ static void print_help(void) {
         "USAGE:\n"
         "  x new <name>        create a new project (alias: x init)\n"
         "  x std [module]      list the standard library and its signatures\n"
-        "  x get <url>         fetch an extension into project/expansion/\n"
+        "  x std install       (re)copy the standard library into expansion/std/\n"
+        "  x get <url>         fetch an extension into expansion/\n"
         "  x remove <name>     remove an extension\n"
         "  x list              list installed extensions\n"
         "  x build [--release|--debug]   build the project (build/<name>)\n"

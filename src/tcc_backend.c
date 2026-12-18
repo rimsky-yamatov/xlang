@@ -199,8 +199,19 @@ static const ModuleMap MODULE_MAP[] = {
     {"zip", "std_zip.c", "z"},
     {"sqlite3", "std_sqlite3.c", "sqlite3"},
     {"test", "std_test.c", NULL},
+#if defined(_WIN32)
+    {"sync", "std_sync.c", NULL},
+#else
+    {"sync", "std_sync.c", "pthread"},
+#endif
 };
 #define MODULE_MAP_N (sizeof(MODULE_MAP) / sizeof(MODULE_MAP[0]))
+
+const char *std_module_c_file(const char *mod) {
+    for (size_t i = 0; i < MODULE_MAP_N; i++)
+        if (strcmp(MODULE_MAP[i].mod, mod) == 0) return MODULE_MAP[i].c_file;
+    return NULL;
+}
 
 bool tcc_compile(const TccInfo *tcc, const char *c_file, const char *output_binary,
                   const char *runtime_dir, PtrVec *used_std_modules, bool release_mode) {
@@ -229,7 +240,11 @@ bool tcc_compile(const TccInfo *tcc, const char *c_file, const char *output_bina
         for (size_t j = 0; j < seen_files.len; j++) if (strcmp((char *)seen_files.items[j], MODULE_MAP[i].c_file) == 0) dup = true;
         if (dup) continue;
         pv_push(&seen_files, (void *)MODULE_MAP[i].c_file);
-        sb_appendf(&files, " %s/%s", runtime_dir, MODULE_MAP[i].c_file);
+        /* the project's own copy (expansion/std/<module>/) wins over the toolchain's */
+        char local[600];
+        snprintf(local, sizeof(local), "expansion/std/%s/%s", MODULE_MAP[i].mod, MODULE_MAP[i].c_file);
+        if (path_exists(local)) sb_appendf(&files, " %s", local);
+        else sb_appendf(&files, " %s/%s", runtime_dir, MODULE_MAP[i].c_file);
         if (MODULE_MAP[i].lib) sb_appendf(&libs, " -l%s", MODULE_MAP[i].lib);
     }
     pv_free(&seen_files);
@@ -239,6 +254,12 @@ bool tcc_compile(const TccInfo *tcc, const char *c_file, const char *output_bina
     sb_append(&cmd, q_tcc);
     free(q_tcc);
     if (tcc->root_dir) { char *q = shell_quote(tcc->root_dir); sb_appendf(&cmd, " -B%s", q); free(q); }
+    for (size_t i = 0; i < MODULE_MAP_N; i++) {
+        if (!included[i]) continue;
+        char localdir[300];
+        snprintf(localdir, sizeof(localdir), "expansion/std/%s", MODULE_MAP[i].mod);
+        if (path_exists(localdir)) sb_appendf(&cmd, " -I%s", localdir);
+    }
     sb_appendf(&cmd, " -I%s", runtime_dir);
     if (release_mode) sb_append(&cmd, " -O2");
     sb_append(&cmd, " -Wall");

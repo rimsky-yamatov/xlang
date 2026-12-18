@@ -200,6 +200,13 @@ static Node *parse_postfix(Parser *p) {
 
 static Node *parse_unary(Parser *p) {
     Token *t = cur(p);
+    if (t->kind == TK_SPAWN) {
+        int sl = t->line, sc2 = t->col;
+        advance_p(p);
+        Node *n = node_new(ND_SPAWN, p->file, sl, sc2);
+        n->a = parse_unary(p);
+        return n;
+    }
     if (t->kind == TK_MINUS || t->kind == TK_NOT || t->kind == TK_AMP || t->kind == TK_STAR) {
         int line = t->line, col = t->col;
         const char *op = t->kind == TK_MINUS ? "-" : t->kind == TK_NOT ? "!" : t->kind == TK_AMP ? "&" : "*";

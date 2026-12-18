@@ -6,7 +6,7 @@
 
 const char *BUILTIN_STD_MODULE_NAMES[] = {
     "io", "string", "array", "map", "mem", "os", "fs", "path", "random",
-    "http", "zip", "sqlite3", "test", NULL
+    "http", "zip", "sqlite3", "test", "sync", NULL
 };
 
 static Symbol *sym_new(SymKind kind, const char *name) {
@@ -181,6 +181,17 @@ static Symbol *build_zip(void) {
     return m;
 }
 
+static Symbol *build_sync(void) {
+    Symbol *m = module_new("sync");
+    /* chan/send/recv/close/drained are generic and handled by sema/codegen */
+    def_fn(m->module_scope, "join", "xstd_sync_join", T(T_VOID), 1, T(T_INT));
+    def_fn(m->module_scope, "sleep_ms", "xstd_sync_sleep_ms", T(T_VOID), 1, T(T_INT));
+    def_fn(m->module_scope, "mutex", "xstd_sync_mutex", T(T_INT), 0);
+    def_fn(m->module_scope, "lock", "xstd_sync_lock", T(T_VOID), 1, T(T_INT));
+    def_fn(m->module_scope, "unlock", "xstd_sync_unlock", T(T_VOID), 1, T(T_INT));
+    return m;
+}
+
 static Symbol *build_test(void) {
     Symbol *m = module_new("test");
     def_fn(m->module_scope, "assert", "xstd_test_assert", T(T_VOID), 2, T(T_BOOL), T(T_STRING));
@@ -215,5 +226,6 @@ Symbol *builtins_lookup_std_module(const char *dotted_name) {
     if (strcmp(short_name, "zip") == 0) return build_zip();
     if (strcmp(short_name, "sqlite3") == 0) return build_sqlite3();
     if (strcmp(short_name, "test") == 0) return build_test();
+    if (strcmp(short_name, "sync") == 0) return build_sync();
     return NULL;
 }

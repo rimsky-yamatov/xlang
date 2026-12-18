@@ -57,6 +57,11 @@ Type *type_struct_named(const char *name) {
     return t;
 }
 bool (*type_conforms_hook)(const char *, const char *) = NULL;
+Type *type_chan(Type *elem) {
+    Type *t = type_alloc(T_CHAN);
+    t->elem = elem;
+    return t;
+}
 Type *type_nullable(Type *elem) {
     Type *t = type_alloc(T_NULLABLE);
     t->elem = elem;
@@ -135,7 +140,7 @@ bool type_unify(Type *a, Type *b) {
     if (a->tag != b->tag) return false;
     switch (a->tag) {
         case T_POINTER: return type_unify(a->elem, b->elem);
-        case T_ARRAY: return type_unify(a->elem, b->elem);
+        case T_ARRAY: case T_CHAN: return type_unify(a->elem, b->elem);
         case T_MAP: return type_unify(a->key, b->key) && type_unify(a->elem, b->elem);
         case T_STRUCT: case T_INTERFACE: return strcmp(a->name, b->name) == 0;
         case T_ENUM: return strcmp(a->name, b->name) == 0;
@@ -149,7 +154,7 @@ bool type_equal(Type *a, Type *b) {
     if (a->tag != b->tag) return false;
     switch (a->tag) {
         case T_POINTER: return type_equal(a->elem, b->elem);
-        case T_NULLABLE: return type_equal(a->elem, b->elem);
+        case T_NULLABLE: case T_CHAN: return type_equal(a->elem, b->elem);
         case T_ARRAY: return type_equal(a->elem, b->elem);
         case T_MAP: return type_equal(a->key, b->key) && type_equal(a->elem, b->elem);
         case T_STRUCT: case T_INTERFACE: return strcmp(a->name, b->name) == 0;
@@ -222,6 +227,11 @@ const char *type_display(Type *t) {
             snprintf(k, sizeof(k), "%s", type_display(t->key));
             snprintf(v, sizeof(v), "%s", type_display(t->elem));
             snprintf(buf, 512, "map<%s,%s>", k, v);
+            return buf;
+        }
+        case T_CHAN: {
+            char inner[400]; snprintf(inner, sizeof(inner), "%s", type_display(t->elem));
+            snprintf(buf, 512, "chan<%s>", inner);
             return buf;
         }
         case T_NULLABLE: {

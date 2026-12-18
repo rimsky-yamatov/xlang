@@ -48,7 +48,7 @@ typedef struct { const char *word; TokenKind kind; } KwEntry;
 static const KwEntry KEYWORDS[] = {
     {"let", TK_LET}, {"const", TK_CONST}, {"fn", TK_FN}, {"if", TK_IF},
     {"else", TK_ELSE}, {"for", TK_FOR}, {"in", TK_IN}, {"return", TK_RETURN},
-    {"break", TK_BREAK}, {"continue", TK_CONTINUE},
+    {"break", TK_BREAK}, {"continue", TK_CONTINUE}, {"spawn", TK_SPAWN},
     {"struct", TK_STRUCT}, {"interface", TK_INTERFACE}, {"trait", TK_TRAIT},
     {"use", TK_USE}, {"as", TK_AS}, {"null", TK_NULL},
     {"true", TK_TRUE}, {"false", TK_FALSE}, {"enum", TK_ENUM},
@@ -307,7 +307,7 @@ const char *token_kind_name(TokenKind k) {
         case TK_PLUS_ASSIGN: return "'+='"; case TK_MINUS_ASSIGN: return "'-='";
         case TK_STAR_ASSIGN: return "'*='"; case TK_SLASH_ASSIGN: return "'/='";
         case TK_AND_AND: return "'&&'"; case TK_OR_OR: return "'||'"; case TK_NOT: return "'!'";
-        case TK_QUESTION: return "'?'"; case TK_QQ: return "'?" "?'";
+        case TK_SPAWN: return "'spawn'"; case TK_QUESTION: return "'?'"; case TK_QQ: return "'?" "?'";
         case TK_AMP: return "'&'";
         case TK_LPAREN: return "'('"; case TK_RPAREN: return "')'";
         case TK_LBRACE: return "'{'"; case TK_RBRACE: return "'}'";
