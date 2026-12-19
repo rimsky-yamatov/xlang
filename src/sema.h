@@ -69,9 +69,11 @@ typedef struct Symbol {
 struct Scope {
     Scope *parent;
     PtrVec symbols; /* Symbol* */
+    PtrVec keys;    /* char*: the name each symbol is looked up by (usually sym->name) */
 };
 
 Scope *scope_new(Scope *parent);
+void scope_define_as(Scope *s, const char *key, Symbol *sym); /* visible as `key` */
 Symbol *scope_lookup(Scope *s, const char *name);
 Symbol *scope_lookup_local(Scope *s, const char *name);
 void scope_define(Scope *s, Symbol *sym);

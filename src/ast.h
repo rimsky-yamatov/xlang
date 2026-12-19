@@ -66,6 +66,8 @@ struct Node {
 
     char *str;
     char *str2;
+    const char *mod;    /* module path of a top-level declaration ("" / NULL = the entry module) */
+    char *plain;        /* declared name before module qualification (non-entry modules) */
     long long ival;
     double fval;
     bool bval;

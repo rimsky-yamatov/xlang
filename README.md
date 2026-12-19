@@ -105,20 +105,46 @@ edit them) and fall back to the toolchain's copy otherwise. `x std install` refr
 - `x test` builds and runs every `tests/*.x`; a test passes when it exits with status 0.
   `std/test` provides `assert`, `eq_int`, `eq_str`.
 
-## Imports
+## Modules and imports
+
+**A file is a module and a folder is a module.** A module's name is its path below a
+search root, without the `.x`:
+
+| on disk | module name |
+|---|---|
+| `src/util.x` | `util` |
+| `src/net/client.x` | `net/client` |
+| `src/geometry/` (all `.x` files inside) | `geometry` |
+| `expansion/vendor/strings.x` | `vendor/strings` |
+| `expansion/std/io/` | `std/io` |
+
+The search roots are the entry file's folder (normally `src/`) and `expansion/`.
+**`expansion` is not part of a module's name**, which is why `expansion/std/io/` is simply
+`std/io`. The entry file is the unnamed root module. All `.x` files directly inside a folder
+form one module (they see each other's names); a nested folder is a separate module.
 
 ```
-const io = @import("std/io")      // standard module: the project's expansion/std/io/
-const util = @import("util.x")    // a local X file (path relative to the importing file)
-const c = @c("math.h")            // a C header
+const io = @import("std/io")          // standard module: the project's expansion/std/io/
+const client = @import("net/client")  // src/net/client.x
+const geo = @import("geometry")       // the folder src/geometry/
+const c = @c("math.h")                // a C header
+
+client::connect(1)                    // function, struct constructor, global: alias::name
+let p = geo::Point(3, 4)              // a struct of the module
+fn area(p: geo::Point) int { ... }    // ... and its type
+let lv: geo::Level = geo::Level::High // enums too
 ```
 
-`std/<module>` is a path, not a member access: it names `expansion/std/<module>/` in the
-project. Inside a project that directory must exist (`x std install` restores it); outside
-a project (a single file, or this repository's `tests/`) the toolchain's copy is used.
-The older spelling `std.io` is no longer accepted. The imported alias is then used with `::`
-(`io::println`), the same operator used for enum variants (`Level::High`); `.` is only for
-fields and methods.
+- Every module has its own namespace: its names are visible to other modules only through
+  the import alias, and two modules may both declare `helper`. A module's own imports are
+  private to it. Everything a module declares at the top level is public (no visibility
+  modifiers yet).
+- Inside a project, `std/<module>` names the project's `expansion/std/<module>/` (it must
+  exist; `x std install` restores it). Outside a project (a single file, or this
+  repository's `tests/`) the toolchain's copy is used.
+- `@import("util.x")` and `@import("std.io")` are not accepted any more.
+- The alias is used with `::` (`io::println`), the operator also used for enum variants;
+  `.` is only for fields and methods.
 
 ## Standard library
 

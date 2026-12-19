@@ -1,4 +1,4 @@
-// error: unknown module 'std/io/x'
+// error: module 'std/io/x' not found
 const io = @import("std/io/x")
 fn main() {
 }

@@ -71,6 +71,15 @@ static Node *parse_type_expr(Parser *p) {
         return n;
     }
     char *name = xstrdup(advance_p(p)->text);
+    while (check(p, TK_COLONCOLON) && p->toks[p->pos + 1].kind == TK_IDENT) {
+        /* alias::Type: a type from an imported module */
+        advance_p(p);
+        const char *member = advance_p(p)->text;
+        StrBuf q; sb_init(&q);
+        sb_appendf(&q, "%s::%s", name, member);
+        free(name);
+        name = sb_take(&q);
+    }
     Node *n = node_new(ND_TYPE, p->file, line, col);
     if (check(p, TK_LT)) {
         advance_p(p);

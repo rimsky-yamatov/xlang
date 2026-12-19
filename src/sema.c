@@ -12,12 +12,12 @@ Scope *scope_new(Scope *parent) {
     Scope *s = xmalloc(sizeof(Scope));
     s->parent = parent;
     pv_init(&s->symbols);
+    pv_init(&s->keys);
     return s;
 }
 Symbol *scope_lookup_local(Scope *s, const char *name) {
     for (size_t i = 0; i < s->symbols.len; i++) {
-        Symbol *sym = s->symbols.items[i];
-        if (strcmp(sym->name, name) == 0) return sym;
+        if (strcmp((char *)s->keys.items[i], name) == 0) return s->symbols.items[i];
     }
     return NULL;
 }
@@ -29,7 +29,8 @@ Symbol *scope_lookup(Scope *s, const char *name) {
     }
     return NULL;
 }
-void scope_define(Scope *s, Symbol *sym) { pv_push(&s->symbols, sym); }
+void scope_define(Scope *s, Symbol *sym) { pv_push(&s->symbols, sym); pv_push(&s->keys, sym->name); }
+void scope_define_as(Scope *s, const char *key, Symbol *sym) { pv_push(&s->symbols, sym); pv_push(&s->keys, xstrdup(key)); }
 
 static Symbol *sym_new(SymKind kind, const char *name) {
     Symbol *s = xmalloc(sizeof(Symbol));
@@ -64,8 +65,40 @@ static Symbol *sym_new(SymKind kind, const char *name) {
 
 typedef struct {
     SemaResult *out;
-    Scope *global;
+    Scope *global;       /* registry of every declaration under its unique (qualified) name */
+    Scope *cur;          /* scope of the module whose code is being processed */
+    PtrVec mod_names;    /* module paths, parallel to mod_scopes */
+    PtrVec mod_scopes;   /* Scope*: a module's own names (plain name -> symbol) */
 } Mod;
+
+/* The scope holding a module's names. The entry module ("" / NULL) lives in
+ * the global scope itself; every other module gets its own scope. */
+static Scope *mod_scope(Mod *m, const char *path) {
+    if (!path || !*path) return m->global;
+    for (size_t i = 0; i < m->mod_names.len; i++)
+        if (strcmp((char *)m->mod_names.items[i], path) == 0) return m->mod_scopes.items[i];
+    Scope *s = scope_new(m->global);
+    pv_push(&m->mod_names, xstrdup(path));
+    pv_push(&m->mod_scopes, s);
+    return s;
+}
+static void use_module_of(Mod *m, Node *item) { m->cur = mod_scope(m, item ? item->mod : NULL); }
+
+/* "geometry/shapes" + "Point" -> "geometry__shapes__Point" (unique C-safe name) */
+static char *qualify_name(const char *path, const char *name) {
+    StrBuf sb; sb_init(&sb);
+    for (const char *c = path; *c; c++) {
+        if (*c == '/') sb_append(&sb, "__"); else sb_append_char(&sb, *c);
+    }
+    sb_append(&sb, "__");
+    sb_append(&sb, name);
+    return sb_take(&sb);
+}
+
+/* make a declaration of a non-entry module visible under its plain name inside its module */
+static void register_plain(Mod *m, Node *item, Symbol *sym) {
+    if (item->plain && item->mod && *item->mod) scope_define_as(mod_scope(m, item->mod), item->plain, sym);
+}
 
 static Mod *g_conform_mod = NULL;
 static bool sema_conforms(const char *struct_name, const char *iface_name) {
@@ -105,6 +138,20 @@ static void check_stmt(Mod *m, Node *s, Scope *sc, CheckCtx *ctx);
 static void check_block(Mod *m, Node *block, Scope *parent, CheckCtx *ctx);
 
 /* ==================== type expressions ==================== */
+
+/* Finds the struct/enum/interface a type name refers to: `Point` in the
+ * current module, or `alias::Point` through an imported module. */
+static Symbol *lookup_type_symbol(Mod *m, const char *name) {
+    const char *sep = strstr(name, "::");
+    if (!sep) return scope_lookup(m->cur, name);
+    char alias[256];
+    size_t n = (size_t)(sep - name);
+    if (n >= sizeof(alias)) return NULL;
+    memcpy(alias, name, n); alias[n] = '\0';
+    Symbol *am = scope_lookup(m->cur, alias);
+    if (!am || am->kind != SYM_MODULE || !am->module_scope) return NULL;
+    return scope_lookup_local(am->module_scope, sep + 2);
+}
 
 static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
     if (!te) return type_fresh_var();
@@ -148,7 +195,7 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
                 }
                 return type_map(type_expr_to_type(m, te->list.items[0], self_name), type_expr_to_type(m, te->list.items[1], self_name));
             }
-            Symbol *gs = scope_lookup(m->global, te->str);
+            Symbol *gs = lookup_type_symbol(m, te->str);
             if (gs && gs->kind == SYM_STRUCT && gs->is_generic) {
                 if (te->list.len != gs->generic_params.len) {
                     diag_error(te->file, te->line, te->col, "struct '%s' takes %zu type argument%s but got %zu",
@@ -165,14 +212,14 @@ static Type *type_expr_to_type(Mod *m, Node *te, const char *self_name) {
         case TY_NAMED: {
             Type *prim = type_lookup_primitive_name(te->str);
             if (prim) return prim;
-            Symbol *sym = scope_lookup(m->global, te->str);
+            Symbol *sym = lookup_type_symbol(m, te->str);
             if (sym && sym->kind == SYM_STRUCT && sym->is_generic) {
                 diag_error(te->file, te->line, te->col, "generic struct '%s' needs type arguments, e.g. %s<int>", te->str, te->str);
                 return type_prim(T_UNKNOWN);
             }
-            if (sym && sym->kind == SYM_STRUCT) return type_struct_named(te->str);
-            if (sym && sym->kind == SYM_ENUM) return type_enum_named(te->str);
-            if (sym && sym->kind == SYM_INTERFACE) return type_interface_named(te->str);
+            if (sym && sym->kind == SYM_STRUCT) return type_struct_named(sym->name);
+            if (sym && sym->kind == SYM_ENUM) return type_enum_named(sym->name);
+            if (sym && sym->kind == SYM_INTERFACE) return type_interface_named(sym->name);
             if (sym && sym->kind == SYM_TRAIT) {
                 diag_error(te->file, te->line, te->col, "trait '%s' cannot be used as a type (it refers to Self); use an interface", te->str);
                 return type_prim(T_UNKNOWN);
@@ -307,6 +354,16 @@ static void fill_iface_or_trait(Mod *m, Node *decl) {
     }
 }
 
+/* struct S : Iface names the interface as written in S's module; store the
+ * interface's unique (qualified) name so every later comparison agrees. */
+static void fixup_conformances(Mod *m, StructInfo *si) {
+    Scope *ms = mod_scope(m, si->decl_node ? si->decl_node->mod : NULL);
+    for (size_t i = 0; i < si->conformances.len; i++) {
+        Symbol *isym = scope_lookup(ms, (char *)si->conformances.items[i]);
+        if (isym && (isym->kind == SYM_INTERFACE || isym->kind == SYM_TRAIT)) si->conformances.items[i] = isym->name;
+    }
+}
+
 static void check_conformance(Mod *m, Node *sd) {
     Symbol *sym = scope_lookup_local(m->global, sd->str);
     if (!sym) return;
@@ -359,6 +416,8 @@ static Type *instantiate_struct(Mod *m, Symbol *tmpl, Type **targs, size_t n, No
         if (member->kind == ND_FN_DECL) member->str2 = xstrdup(key.data); /* methods belong to the instance */
     }
     tp_subst(clone, &tmpl->generic_params, targs);
+    Scope *saved_cur = m->cur;
+    m->cur = mod_scope(m, tmpl->fn_node->mod);   /* the template's names, not the caller's */
     declare_struct_shell(m, clone);
     Symbol *isym = scope_lookup_local(m->global, key.data);
     if (isym && isym->struct_info) {
@@ -367,8 +426,12 @@ static Type *instantiate_struct(Mod *m, Symbol *tmpl, Type **targs, size_t n, No
         isym->struct_info->ntargs = n;
     }
     fill_struct_body(m, clone);
-    if (g_pass2_done) check_conformance(m, clone);
-    else pv_push(&g_pending_conformance, clone);
+    if (g_pass2_done) {
+        Symbol *csym = scope_lookup_local(m->global, key.data);
+        if (csym && csym->struct_info) fixup_conformances(m, csym->struct_info);
+        check_conformance(m, clone);
+    } else pv_push(&g_pending_conformance, clone);
+    m->cur = saved_cur;
     Type *t = type_struct_named(key.data);
     sb_free(&key);
     return t;
@@ -657,7 +720,10 @@ static Type *check_generic_fn_call(Mod *m, Node *call, Symbol *gen, Scope *sc, C
         clone->str = xstrdup(key.data);
         pv_init(&clone->list2);          /* the instance has no type parameters */
         tp_subst(clone, &gen->generic_params, binds);
+        Scope *saved_cur = m->cur;
+        m->cur = mod_scope(m, decl->mod);
         inst = declare_fn_signature(m, clone, NULL);
+        m->cur = saved_cur;
         scope_define(m->global, inst);
         pv_push(&m->out->functions, inst);   /* body is checked by the pass-3 loop */
         pv_push(&gen->instance_keys, xstrdup(key.data));
@@ -682,6 +748,8 @@ static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
             return type_prim(T_ERROR_T);
         }
         Symbol *sym = scope_lookup(sc, callee->str);
+        if (sym && (sym->kind == SYM_FN || sym->kind == SYM_STRUCT) && strcmp(sym->name, callee->str) != 0)
+            callee->str = xstrdup(sym->name);   /* a module's function/struct is called by its qualified name */
         if (!sym) { diag_error(callee->file, callee->line, callee->col, "undefined function or type '%s'", callee->str); for (size_t i=0;i<call->list.len;i++) check_expr(m, call->list.items[i], sc, ctx); return type_prim(T_UNKNOWN); }
         if (sym->kind == SYM_STRUCT && sym->is_generic) {
             /* Stack(...) of a generic struct: take the type arguments from the
@@ -777,9 +845,24 @@ static Type *check_call(Mod *m, Node *call, Scope *sc, CheckCtx *ctx) {
             for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
             return type_prim(T_UNKNOWN);
         }
+        if (!mod_sym->std_module_name && (fn->kind == SYM_STRUCT || fn->is_generic)) {
+            /* geometry::Point(1, 2) / util::first(xs): treat it as an ordinary call of the
+             * module's (qualified) name, which the global registry resolves */
+            callee->kind = ND_IDENT;
+            callee->str = xstrdup(fn->name);
+            callee->a = NULL;
+            return check_call(m, call, sc, ctx);
+        }
+        if (fn->kind != SYM_FN) {
+            diag_error(callee->file, callee->line, callee->col, "'%s' in '%s' is not a function", callee->str, mod_sym->name);
+            for (size_t i = 0; i < call->list.len; i++) check_expr(m, call->list.items[i], sc, ctx);
+            return type_prim(T_UNKNOWN);
+        }
         char qualified[256];
         snprintf(qualified, sizeof(qualified), "%s::%s", mod_sym->name, callee->str);
         check_args_against(m, call, &fn->param_types, qualified, sc, ctx);
+        if (!mod_sym->std_module_name && strcmp(fn->name, callee->str) != 0) callee->str = xstrdup(fn->name);
+        call->sema_ref = fn;
         return fn->ret_type;
     }
 
@@ -973,7 +1056,11 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
         case ND_IDENT: {
             Symbol *sym = scope_lookup(sc, e->str);
             if (sym) {
-                if (sym->kind == SYM_VAR) { e->sema_ref = sym; result = sym->type; break; }
+                if (sym->kind == SYM_VAR) {
+                    e->sema_ref = sym; result = sym->type;
+                    if (strcmp(sym->name, e->str) != 0) e->str = xstrdup(sym->name); /* module-level name -> qualified */
+                    break;
+                }
                 if (sym->kind == SYM_MODULE) { e->sema_ref = sym; result = type_prim(T_VOID); break; }
                 if (sym->kind == SYM_ENUM) { e->sema_ref = sym; result = type_prim(T_VOID); break; }
                 diag_error(e->file, e->line, e->col, "'%s' is not a value", e->str);
@@ -1024,8 +1111,8 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
             Node *call = e->a;
             result = type_prim(T_INT); /* the thread id, for sync::join */
             bool have_sync = false;
-            for (size_t i = 0; i < m->global->symbols.len; i++) {
-                Symbol *g = m->global->symbols.items[i];
+            for (size_t i = 0; i < m->cur->symbols.len; i++) {
+                Symbol *g = m->cur->symbols.items[i];
                 if (g->kind == SYM_MODULE && g->std_module_name && strcmp(g->std_module_name, "sync") == 0) have_sync = true;
             }
             if (!have_sync) diag_error(e->file, e->line, e->col, "spawn needs the sync module: const sync = @import(\"std/sync\")");
@@ -1076,6 +1163,27 @@ static Type *check_expr(Mod *m, Node *e, Scope *sc, CheckCtx *ctx) {
                     if (strcmp((char *)base_sym->enum_variants.items[i], e->str) == 0) { result = type_enum_named(base_sym->name); goto done; }
                 }
                 diag_error(e->file, e->line, e->col, "enum '%s' has no variant '%s'", base_sym->name, e->str);
+                result = type_prim(T_UNKNOWN);
+                break;
+            }
+            if (base_sym && base_sym->kind == SYM_MODULE && base_sym->module_scope && !base_sym->std_module_name && !base_sym->is_c_module) {
+                Symbol *member = scope_lookup_local(base_sym->module_scope, e->str);
+                if (member && member->kind == SYM_ENUM) {
+                    /* geometry::Color (as the base of geometry::Color::Red): same as a bare enum name */
+                    e->sema_ref = member;
+                    result = type_prim(T_VOID);
+                    break;
+                }
+                if (member && member->kind == SYM_VAR) {
+                    /* geometry::origin: a global of another module -> plain identifier of its qualified name */
+                    e->kind = ND_IDENT;
+                    e->str = xstrdup(member->name);
+                    e->a = NULL;
+                    e->sema_ref = member;
+                    result = member->type;
+                    break;
+                }
+                diag_error(e->file, e->line, e->col, "no value '%s' in module '%s'", e->str, base_sym->name);
                 result = type_prim(T_UNKNOWN);
                 break;
             }
@@ -1243,7 +1351,8 @@ static void check_block(Mod *m, Node *block, Scope *parent, CheckCtx *ctx) {
 
 static void check_fn_body(Mod *m, Symbol *fn) {
     if (!fn->fn_node->a) return; /* signature only (interface/trait) */
-    Scope *fn_scope = scope_new(m->global);
+    m->cur = mod_scope(m, fn->fn_node ? fn->fn_node->mod : NULL);
+    Scope *fn_scope = scope_new(m->cur);
     for (size_t i = 0; i < fn->param_names.len; i++) {
         Symbol *p = sym_new(SYM_VAR, fn->param_names.items[i]);
         p->type = fn->param_types.items[i];
@@ -1301,20 +1410,18 @@ static void handle_top_level_import(Mod *m, Node *let_node) {
                 if (!already) pv_push(&m->out->used_std_modules, xstrdup(mod->std_module_name));
             }
         } else {
-            /* local .x file import: the loader already parsed and merged
-             * this file's top-level items into the single global scope
-             * (see loader.c), so the module simply forwards lookups
-             * there. This means local-file imports don't get their own
-             * isolated namespace in this draft (a name declared in any
-             * loaded file is reachable both unqualified and via any
-             * alias) - documented as a v0 simplification in the README. */
+            /* a module of this project: src/<path>.x, src/<path>/ or the same under
+             * expansion/ (the loader found and parsed it; "expansion" is not part
+             * of the name). Its names live in its own scope. */
             size_t sl = strlen(imp->str);
-            if (strncmp(imp->str, "std.", 4) == 0)
+            if (strncmp(imp->str, "std/", 4) == 0)
+                diag_error(imp->file, imp->line, imp->col, "module '%s' not found: standard modules are std/<name>, e.g. std/io", imp->str);
+            else if (strncmp(imp->str, "std.", 4) == 0)
                 diag_error(imp->file, imp->line, imp->col, "'%s' is no longer supported: write @import(\"std/%s\")", imp->str, imp->str + 4);
-            else if (!(sl > 2 && imp->str[sl - 2] == '.' && imp->str[sl - 1] == 'x'))
-                diag_error(imp->file, imp->line, imp->col, "unknown module '%s': standard modules look like \"std/io\", local files end in .x", imp->str);
+            else if (sl > 2 && imp->str[sl - 2] == '.' && imp->str[sl - 1] == 'x')
+                diag_error(imp->file, imp->line, imp->col, "module paths have no extension: write @import(\"%.*s\")", (int)(sl - 2), imp->str);
             mod = sym_new(SYM_MODULE, let_node->str);
-            mod->module_scope = m->global;
+            mod->module_scope = mod_scope(m, imp->str);
         }
         free(std_dotted);
     } else { /* ND_CIMPORT */
@@ -1328,7 +1435,7 @@ static void handle_top_level_import(Mod *m, Node *let_node) {
         if (!already) pv_push(&m->out->c_headers, xstrdup(imp->str));
     }
     mod->name = xstrdup(let_node->str);
-    scope_define(m->global, mod);
+    scope_define(m->cur, mod);   /* imports are per module: the alias is private to the importing module */
     let_node->sema_ref = mod;
 }
 
@@ -1346,14 +1453,35 @@ SemaResult sema_analyze(Node *program) {
     out.global_scope = scope_new(NULL);
     out.ok = true;
 
-    Mod m; m.out = &out; m.global = out.global_scope;
+    Mod m; m.out = &out; m.global = out.global_scope; m.cur = m.global;
+    pv_init(&m.mod_names); pv_init(&m.mod_scopes);
     g_conform_mod = &m;
     type_conforms_hook = sema_conforms;
+
+    /* pass 0: declarations of non-entry modules get unique qualified names
+     * (geometry/shapes + Point -> geometry__shapes__Point); inside their own
+     * module they are still found by the plain name (see register_plain) */
+    for (size_t i = 0; i < program->list.len; i++) {
+        Node *item = program->list.items[i];
+        if (!item->mod || !*item->mod) continue;
+        bool is_import = item->kind == ND_LET && item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT);
+        bool renames = item->kind == ND_STRUCT_DECL || item->kind == ND_ENUM_DECL || item->kind == ND_INTERFACE_DECL ||
+                       item->kind == ND_TRAIT_DECL || item->kind == ND_FN_DECL || (item->kind == ND_LET && !is_import);
+        if (!renames || !item->str) continue;
+        item->plain = item->str;
+        item->str = qualify_name(item->mod, item->plain);
+        if (item->kind == ND_STRUCT_DECL)
+            for (size_t k = 0; k < item->list.len; k++) {
+                Node *member = item->list.items[k];
+                if (member->kind == ND_FN_DECL) member->str2 = xstrdup(item->str); /* methods belong to the qualified struct */
+            }
+    }
 
     /* pass 1a: imports (so functions can reference module aliases) */
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
         if (item->kind == ND_LET && item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT)) {
+            use_module_of(&m, item);
             handle_top_level_import(&m, item);
         }
     }
@@ -1361,51 +1489,51 @@ SemaResult sema_analyze(Node *program) {
     /* pass 1b: struct/enum/interface/trait/fn shells */
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
+        use_module_of(&m, item);
         switch (item->kind) {
             case ND_STRUCT_DECL:
                 if (is_generic_decl(item)) {
-                    if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->str); break; }
+                    if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->plain ? item->plain : item->str); break; }
                     Symbol *g = sym_new(SYM_STRUCT, item->str);
                     g->is_generic = true;
                     g->fn_node = item;
                     for (size_t q = 0; q < item->a->list.len; q++) pv_push(&g->generic_params, xstrdup(((Node *)item->a->list.items[q])->str));
                     scope_define(m.global, g);
-                } else declare_struct_shell(&m, item);
+                    register_plain(&m, item, g);
+                } else {
+                    declare_struct_shell(&m, item);
+                    Symbol *ss = scope_lookup_local(m.global, item->str);
+                    if (ss) register_plain(&m, item, ss);
+                }
                 break;
             case ND_ENUM_DECL: {
                 Symbol *sym = sym_new(SYM_ENUM, item->str);
                 for (size_t j = 0; j < item->list.len; j++) pv_push(&sym->enum_variants, xstrdup(((Node *)item->list.items[j])->str));
                 scope_define(m.global, sym);
+                register_plain(&m, item, sym);
                 pv_push(&out.enums, sym);
                 break;
             }
-            case ND_INTERFACE_DECL: { Symbol *sym = sym_new(SYM_INTERFACE, item->str); scope_define(m.global, sym); pv_push(&out.interfaces, sym); break; }
-            case ND_TRAIT_DECL: { Symbol *sym = sym_new(SYM_TRAIT, item->str); scope_define(m.global, sym); break; }
+            case ND_INTERFACE_DECL: { Symbol *sym = sym_new(SYM_INTERFACE, item->str); scope_define(m.global, sym); register_plain(&m, item, sym); pv_push(&out.interfaces, sym); break; }
+            case ND_TRAIT_DECL: { Symbol *sym = sym_new(SYM_TRAIT, item->str); scope_define(m.global, sym); register_plain(&m, item, sym); break; }
             case ND_FN_DECL: {
-                if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->str); break; }
+                if (scope_lookup_local(m.global, item->str)) { diag_error(item->file, item->line, item->col, "'%s' is already declared", item->plain ? item->plain : item->str); break; }
                 if (item->list2.len > 0) {
                     /* generic: remember the declaration, instantiate on use */
                     Symbol *g = sym_new(SYM_FN, item->str);
                     g->is_generic = true;
                     g->fn_node = item;
-                    for (size_t i = 0; i < item->list2.len; i++) pv_push(&g->generic_params, xstrdup(((Node *)item->list2.items[i])->str));
+                    for (size_t k = 0; k < item->list2.len; k++) pv_push(&g->generic_params, xstrdup(((Node *)item->list2.items[k])->str));
                     scope_define(m.global, g);
+                    register_plain(&m, item, g);
                     break;
                 }
                 break; /* signature is declared in pass 1c, once every struct shell exists */
             }
             case ND_USE_DECL: {
-                Symbol *target = scope_lookup(m.global, item->str);
+                Symbol *target = scope_lookup(m.cur, item->str);
                 if (!target) diag_error(item->file, item->line, item->col, "'use %s as %s': '%s' is not defined", item->str, item->str2, item->str);
-                else scope_define(m.global, target); /* re-register under str2 below */
-                if (target) {
-                    /* register a shallow alias symbol under the new name */
-                    Symbol *alias = target; /* share the same Symbol; name lookups use table key, not sym->name, so add another entry with new lookup name */
-                    Symbol *wrapper = sym_new(alias->kind, item->str2);
-                    *wrapper = *alias;
-                    wrapper->name = xstrdup(item->str2);
-                    scope_define(m.global, wrapper);
-                }
+                else scope_define_as(m.cur, item->str2, target); /* one more name for the same symbol */
                 break;
             }
             default: break;
@@ -1419,46 +1547,57 @@ SemaResult sema_analyze(Node *program) {
         Node *item = program->list.items[i];
         if (item->kind != ND_FN_DECL || item->list2.len > 0) continue;
         if (scope_lookup_local(m.global, item->str)) continue; /* duplicate already reported in pass 1b */
+        use_module_of(&m, item);
         Symbol *fn = declare_fn_signature(&m, item, NULL);
         scope_define(m.global, fn);
+        register_plain(&m, item, fn);
         pv_push(&out.functions, fn);
     }
 
     /* pass 2: fill struct fields/methods, interface/trait signatures */
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
+        use_module_of(&m, item);
         if (item->kind == ND_STRUCT_DECL && is_generic_decl(item)) continue;
         if (item->kind == ND_STRUCT_DECL) fill_struct_body(&m, item);
         else if (item->kind == ND_INTERFACE_DECL || item->kind == ND_TRAIT_DECL) fill_iface_or_trait(&m, item);
     }
+    for (size_t i = 0; i < out.structs.len; i++) fixup_conformances(&m, out.structs.items[i]);
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
+        use_module_of(&m, item);
         if (item->kind == ND_STRUCT_DECL && !is_generic_decl(item)) check_conformance(&m, item);
     }
     g_pass2_done = true;
-    for (size_t i = 0; i < g_pending_conformance.len; i++) check_conformance(&m, g_pending_conformance.items[i]);
+    for (size_t i = 0; i < g_pending_conformance.len; i++) {
+        use_module_of(&m, g_pending_conformance.items[i]);
+        check_conformance(&m, g_pending_conformance.items[i]);
+    }
 
-    /* pass 3: check all function/method bodies */
-    for (size_t i = 0; i < out.functions.len; i++) check_fn_body(&m, out.functions.items[i]);
-
-    /* pass 3b: remaining top-level let/const (non-import initializers) */
+    /* pass 3a: top-level let/const (non-import initializers). These come before
+     * the function bodies so that functions can use the globals. */
     CheckCtx top_ctx; top_ctx.fn_ret_type = type_prim(T_VOID); top_ctx.current_struct = NULL; top_ctx.loop_depth = 0; top_ctx.expect_type = NULL; top_ctx.call_expect = NULL;
     for (size_t i = 0; i < program->list.len; i++) {
         Node *item = program->list.items[i];
         if (item->kind == ND_LET && !(item->a && (item->a->kind == ND_IMPORT || item->a->kind == ND_CIMPORT))) {
-            Type *init_t = check_expr(&m, item->a, m.global, &top_ctx);
+            use_module_of(&m, item);
+            Type *init_t = check_expr(&m, item->a, m.cur, &top_ctx);
             Type *final_t = item->type_ann ? type_expr_to_type(&m, item->type_ann, NULL) : init_t;
-            if (item->type_ann && !type_unify(final_t, init_t)) diag_error(item->file, item->line, item->col, "cannot initialize '%s' of type %s with value of type %s", item->str, type_display(final_t), type_display(init_t));
+            if (item->type_ann && !type_unify(final_t, init_t)) diag_error(item->file, item->line, item->col, "cannot initialize '%s' of type %s with value of type %s", item->plain ? item->plain : item->str, type_display(final_t), type_display(init_t));
             Symbol *var = sym_new(SYM_VAR, item->str);
             var->type = final_t;
             var->is_const = item->bval;
             scope_define(m.global, var);
+            register_plain(&m, item, var);
             item->sema_type = final_t;
             item->sema_ref = var;
             pv_push(&out.globals, var);
             pv_push(&out.global_inits, item);
         }
     }
+
+    /* pass 3b: check all function/method bodies (instances created on the way are appended) */
+    for (size_t i = 0; i < out.functions.len; i++) check_fn_body(&m, out.functions.items[i]);
 
     /* pass 4: finalize inference */
     type_default_all_unbound();

@@ -8,6 +8,8 @@ Node *node_new(NodeKind kind, const char *file, int line, int col) {
     n->col = col;
     n->str = NULL;
     n->str2 = NULL;
+    n->mod = NULL;
+    n->plain = NULL;
     n->ival = 0;
     n->fval = 0;
     n->bval = false;
@@ -26,6 +28,8 @@ Node *node_clone(const Node *n) {
     Node *c = node_new(n->kind, n->file, n->line, n->col);
     c->str = n->str ? xstrdup(n->str) : NULL;
     c->str2 = n->str2 ? xstrdup(n->str2) : NULL;
+    c->mod = n->mod;
+    c->plain = n->plain ? xstrdup(n->plain) : NULL;
     c->ival = n->ival; c->fval = n->fval; c->bval = n->bval;
     c->tek = n->tek;
     c->a = node_clone(n->a); c->b = node_clone(n->b); c->c = node_clone(n->c);
