@@ -9,11 +9,19 @@
 #define X_UTIL_H
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdbool.h>
 
 /* ---- allocation helpers (abort on OOM; a compiler has nothing sane to
  * do if malloc fails, so we fail loudly instead of propagating NULLs
  * through code that never checks for them). ---- */
+/* Run a shell command / read its output. On Windows cmd.exe strips the first and
+ * last quote of a command that starts with a quote (and has more than two), which
+ * breaks `"tcc.exe" -I"dir" ...`; these wrap the command in one extra pair. */
+int x_system(const char *cmd);
+FILE *x_popen(const char *cmd, const char *mode);
+int x_pclose(FILE *f);
+
 void *xmalloc(size_t n);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);

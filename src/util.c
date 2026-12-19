@@ -1,3 +1,6 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "util.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,3 +181,18 @@ void diag_reset(void) {
     }
     g_diags_len = 0;
 }
+
+#if defined(_WIN32)
+static char *wrap_cmd(const char *cmd) {
+    StrBuf sb; sb_init(&sb);
+    sb_append_char(&sb, '"'); sb_append(&sb, cmd); sb_append_char(&sb, '"');
+    return sb_take(&sb);
+}
+int x_system(const char *cmd) { char *w = wrap_cmd(cmd); int rc = system(w); free(w); return rc; }
+FILE *x_popen(const char *cmd, const char *mode) { char *w = wrap_cmd(cmd); FILE *f = _popen(w, mode); free(w); return f; }
+int x_pclose(FILE *f) { return _pclose(f); }
+#else
+int x_system(const char *cmd) { return system(cmd); }
+FILE *x_popen(const char *cmd, const char *mode) { return popen(cmd, mode); }
+int x_pclose(FILE *f) { return pclose(f); }
+#endif

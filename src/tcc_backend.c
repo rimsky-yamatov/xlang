@@ -75,7 +75,7 @@ char *x_home_dir(void) {
 
 static bool run_shell(const char *cmd) {
     fprintf(stderr, "  $ %s\n", cmd);
-    int rc = system(cmd);
+    int rc = x_system(cmd);
     return rc == 0;
 }
 
@@ -266,7 +266,11 @@ bool tcc_compile(const TccInfo *tcc, const char *c_file, const char *output_bina
 
     char *qc = shell_quote(c_file);
     char *qo = shell_quote(output_binary);
+#if defined(_WIN32)
+    sb_appendf(&cmd, " %s%s -o %s%s", qc, files.data, qo, libs.data);   /* TinyCC for Windows has no libm */
+#else
     sb_appendf(&cmd, " %s%s -o %s -lm%s", qc, files.data, qo, libs.data);
+#endif
     free(qc); free(qo);
 
     bool ok = run_shell(cmd.data);

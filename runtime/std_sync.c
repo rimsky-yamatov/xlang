@@ -6,13 +6,17 @@
 #if defined(_WIN32)
 #include <windows.h>
 typedef CRITICAL_SECTION x_mtx;
-typedef CONDITION_VARIABLE x_cnd;
+/* Condition variables (Vista+) are missing from TinyCC's Windows headers, so a
+ * "wait" releases the lock, sleeps a millisecond and re-acquires it; every
+ * caller re-checks its predicate in a loop, which makes this correct (if not
+ * the fastest) and broadcast a no-op. */
+typedef int x_cnd;
 static void mtx_init_(x_mtx *m) { InitializeCriticalSection(m); }
 static void mtx_lock_(x_mtx *m) { EnterCriticalSection(m); }
 static void mtx_unlock_(x_mtx *m) { LeaveCriticalSection(m); }
-static void cnd_init_(x_cnd *c) { InitializeConditionVariable(c); }
-static void cnd_wait_(x_cnd *c, x_mtx *m) { SleepConditionVariableCS(c, m, INFINITE); }
-static void cnd_broadcast_(x_cnd *c) { WakeAllConditionVariable(c); }
+static void cnd_init_(x_cnd *c) { (void)c; }
+static void cnd_wait_(x_cnd *c, x_mtx *m) { (void)c; LeaveCriticalSection(m); Sleep(1); EnterCriticalSection(m); }
+static void cnd_broadcast_(x_cnd *c) { (void)c; }
 typedef HANDLE x_thr;
 typedef struct { void (*fn)(void *); void *arg; } thr_start;
 static DWORD WINAPI thr_entry(LPVOID p) { thr_start s = *(thr_start *)p; free(p); s.fn(s.arg); return 0; }

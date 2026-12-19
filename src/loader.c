@@ -12,6 +12,17 @@
 #include <string.h>
 #include <limits.h>
 #include <sys/stat.h>
+#ifndef X_STAT_MACROS
+#define X_STAT_MACROS
+#if defined(_WIN32)
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#endif
+#endif
 #include <dirent.h>
 #ifndef PATH_MAX
 #define PATH_MAX 4096

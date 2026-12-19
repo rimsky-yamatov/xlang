@@ -26,7 +26,7 @@ if not %ERRORLEVEL%==0 exit /b 1
 if not exist toolchain\tcc\tcc.exe (
     echo Building bundled TinyCC...
     pushd third_party\tinycc\win32
-    call build-tcc.bat -c gcc -t 64 -i "%ROOT%toolchain\tcc"
+    call build-tcc.bat -c gcc -t x86_64 -i "%ROOT%toolchain\tcc"
     popd
 )
 if not exist toolchain\tcc\tcc.exe (

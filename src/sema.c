@@ -1,6 +1,19 @@
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "sema.h"
 #include <sys/stat.h>
+#ifndef X_STAT_MACROS
+#define X_STAT_MACROS
+#if defined(_WIN32)
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#endif
+#endif
 #include "builtins.h"
 #include <string.h>
 #include <stdio.h>

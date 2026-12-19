@@ -252,7 +252,7 @@ static int cmd_run(int argc, char **argv) {
     sb_appendf(&cmd, "'%s'", out);
 #endif
     for (int i = 0; i < argc; i++) sb_appendf(&cmd, " \"%s\"", argv[i]);
-    int rc = system(cmd.data);
+    int rc = x_system(cmd.data);
     sb_free(&cmd);
     free(out);
     return rc;
@@ -282,9 +282,9 @@ static int cmd_emit_c(const char *path, const char *out_path) {
 
 static int cmd_clean(void) {
 #if defined(_WIN32)
-    if (system("rmdir /s /q build 2>NUL") < 0) { /* build/ may not exist; ignore */ }
+    if (x_system("rmdir /s /q build 2>NUL") < 0) { /* build/ may not exist; ignore */ }
 #else
-    if (system("rm -rf build") < 0) { /* build/ may not exist; ignore */ }
+    if (x_system("rm -rf build") < 0) { /* build/ may not exist; ignore */ }
 #endif
     printf("x: cleaned build/\n");
     return 0;
@@ -304,7 +304,7 @@ static int cmd_test(void) {
 #else
     sb_append(&cmd, "ls tests/*.x 2>/dev/null");
 #endif
-    FILE *p = popen(cmd.data, "r");
+    FILE *p = x_popen(cmd.data, "r");
     sb_free(&cmd);
     if (!p) { fprintf(stderr, "x: could not list tests/\n"); return 1; }
     char line[512];
@@ -337,17 +337,22 @@ static int cmd_test(void) {
         free(c_code);
         TccInfo tcc = tcc_locate();
         char *runtime_dir = x_runtime_dir();
-        char bin_path[700]; snprintf(bin_path, sizeof(bin_path), "build/tests/%s.bin", base);
+        char bin_path[700];
+#if defined(_WIN32)
+        snprintf(bin_path, sizeof(bin_path), "build/tests/%s.exe", base);
+#else
+        snprintf(bin_path, sizeof(bin_path), "build/tests/%s.bin", base);
+#endif
         bool ok = tcc.found && tcc_compile(&tcc, c_path, bin_path, runtime_dir, &r.used_std_modules, false);
         free(runtime_dir);
         if (!ok) { printf("FAIL (build error)\n"); continue; }
         StrBuf run; sb_init(&run); sb_appendf(&run, "\"%s\"", bin_path);
-        int rc = system(run.data);
+        int rc = x_system(run.data);
         sb_free(&run);
         if (rc == 0) { printf("ok\n"); passed++; }
         else printf("FAIL (exited %d)\n", rc);
     }
-    pclose(p);
+    x_pclose(p);
 
     /* every .x under tests/errors must FAIL to compile with a message containing the text
      * given on the first line:  // error: some substring */
@@ -358,7 +363,7 @@ static int cmd_test(void) {
 #else
         sb_append(&lc, "ls tests/errors/*.x 2>/dev/null");
 #endif
-        FILE *ep = popen(lc.data, "r");
+        FILE *ep = x_popen(lc.data, "r");
         sb_free(&lc);
         char eline[512];
         while (ep && fgets(eline, sizeof(eline), ep)) {
@@ -385,16 +390,16 @@ static int cmd_test(void) {
             if (!want[0]) { printf("FAIL (missing '// error: ...' first line)\n"); continue; }
             StrBuf cc; sb_init(&cc);
             sb_appendf(&cc, "\"%s\" check \"%s\" 2>&1", g_argv0, path);
-            FILE *cp = popen(cc.data, "r");
+            FILE *cp = x_popen(cc.data, "r");
             sb_free(&cc);
             char out[8192]; size_t olen = 0;
             while (cp && olen < sizeof(out) - 1) { size_t r = fread(out + olen, 1, sizeof(out) - 1 - olen, cp); if (r == 0) break; olen += r; }
             out[olen] = '\0';
-            int crc = cp ? pclose(cp) : -1;
+            int crc = cp ? x_pclose(cp) : -1;
             if (crc != 0 && strstr(out, want)) { printf("ok\n"); passed++; }
             else printf("FAIL (expected a compile error containing \"%s\")\n", want);
         }
-        if (ep) pclose(ep);
+        if (ep) x_pclose(ep);
     }
     printf("%d/%d tests passed\n", passed, total);
     return passed == total ? 0 : 1;
@@ -408,7 +413,7 @@ static int cmd_get(const char *url) {
     snprintf(dest, sizeof(dest), "expansion/%s", name);
     StrBuf cmd; sb_init(&cmd);
     sb_appendf(&cmd, "git clone --depth 1 \"%s\" \"%s\"", url, dest);
-    int rc = system(cmd.data);
+    int rc = x_system(cmd.data);
     sb_free(&cmd);
     if (rc != 0) { fprintf(stderr, "x: failed to fetch '%s'\n", url); return 1; }
     printf("x: fetched '%s' into %s\n", url, dest);
@@ -425,7 +430,7 @@ static int cmd_remove(const char *name) {
 #else
     sb_appendf(&cmd, "rm -rf \"%s\"", dest);
 #endif
-    if (system(cmd.data) < 0) { fprintf(stderr, "x: failed to remove '%s'\n", name); }
+    if (x_system(cmd.data) < 0) { fprintf(stderr, "x: failed to remove '%s'\n", name); }
     sb_free(&cmd);
     printf("x: removed '%s'\n", name);
     return 0;
@@ -439,7 +444,7 @@ static int cmd_list(void) {
 #else
     sb_append(&cmd, "ls expansion");
 #endif
-    if (system(cmd.data) < 0) { fprintf(stderr, "x: failed to list extensions\n"); }
+    if (x_system(cmd.data) < 0) { fprintf(stderr, "x: failed to list extensions\n"); }
     sb_free(&cmd);
     return 0;
 }
@@ -588,7 +593,7 @@ static int cmd_repl(void) {
 #else
         sb_appendf(&run, "'%s'", bin);
 #endif
-        if (system(run.data) < 0) { fprintf(stderr, "x: failed to run\n"); }
+        if (x_system(run.data) < 0) { fprintf(stderr, "x: failed to run\n"); }
         sb_free(&run);
     }
     sb_free(&top); sb_free(&body);
